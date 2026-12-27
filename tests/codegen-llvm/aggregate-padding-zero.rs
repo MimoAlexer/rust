@@ -212,6 +212,15 @@ pub fn tuple_tail_only_non_zero(dest: *mut TupleTailOnly) {
     }
 }
 
+// A byte array has byte alignment even when stored as a single integer.
+// CHECK-LABEL: @const_array(
+#[no_mangle]
+pub fn const_array(dest: &mut [u8; 4]) {
+    // x86_64: store i32 67305985, ptr %dest, align 1
+    // powerpc64: store i32 16909060, ptr %dest, align 1
+    *dest = [1, 2, 3, 4];
+}
+
 // Regression test for the debug assertion failure in
 // `try_codegen_const_aggregate_as_immediate` when the MIR aggregate's
 // variant index doesn't match the layout's `Variants::Single { index }`.

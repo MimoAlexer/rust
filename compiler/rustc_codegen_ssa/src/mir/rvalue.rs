@@ -28,17 +28,21 @@ impl<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>> FunctionCx<'a, 'tcx, Bx> {
         operands: &IndexVec<abi::FieldIdx, mir::Operand<'tcx>>,
     ) -> bool {
         // Keep this allowlist limited to aggregate kinds with direct codegen coverage.
-        // Extract the variant index at the same time so we can verify it against
-        // the layout below. Tuples always use `FIRST_VARIANT` (index 0); the
-        // `None` in the `Adt` arm excludes unions (which carry an active field).
-        let variant_index = match kind {
-            mir::AggregateKind::Tuple => FIRST_VARIANT,
-            mir::AggregateKind::Adt(_, variant_index, _, _, None) => *variant_index,
+        let variant_index = match (kind, &dest.layout.fields) {
+            (mir::AggregateKind::Tuple, abi::FieldsShape::Arbitrary { .. }) => FIRST_VARIANT,
+            // Larger arrays can benefit from vector stores instead.
+            (mir::AggregateKind::Array(_), abi::FieldsShape::Array { .. })
+                if operands.len() > 1
+                    && dest.layout.size <= bx.tcx().data_layout.pointer_size() =>
+            {
+                FIRST_VARIANT
+            }
+            // Exclude unions, which carry an active field.
+            (mir::AggregateKind::Adt(_, index, _, _, None), abi::FieldsShape::Arbitrary { .. }) => {
+                *index
+            }
             _ => return false,
         };
-        if !matches!(dest.layout.fields, abi::FieldsShape::Arbitrary { .. }) {
-            return false;
-        }
         // `dest.layout` is the layout of the *overall* type, not a specific
         // variant. When the layout is `Variants::Single { index: M }`, the
         // field offsets and counts below all refer to variant M. If the MIR

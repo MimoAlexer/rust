@@ -81,6 +81,10 @@ impl<'tcx> crate::MirPass<'tcx> for ReferencePropagation {
     fn run_pass(&self, tcx: TyCtxt<'tcx>, body: &mut Body<'tcx>) {
         debug!(def_id = ?body.source.def_id());
         move_to_copy_pointers(tcx, body);
+        // Only pointer-typed locals can be propagation targets.
+        if !body.local_decls.iter().any(|decl| decl.ty.is_any_ptr()) {
+            return;
+        }
         while propagate_ssa(tcx, body) {}
     }
 }

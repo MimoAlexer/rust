@@ -1696,16 +1696,36 @@ pub trait UpperExp: PointeeSized {
 /// [`write!`]: crate::write!
 #[stable(feature = "rust1", since = "1.0.0")]
 pub fn write(output: &mut dyn Write, fmt: Arguments<'_>) -> Result {
-    write_impl(output, fmt)
+    write_inner::<false>(output, fmt, false)
 }
 
-// Allow alloc to specialize the template loop for String without inlining it at every call site.
+// Expose short, statically known templates to constant propagation.
 #[doc(hidden)]
 #[unstable(feature = "fmt_internals", reason = "internal to standard library", issue = "none")]
 #[inline(always)]
-pub fn write_impl(output: &mut dyn Write, fmt: Arguments<'_>) -> Result {
+pub fn write_impl<W: Write>(output: &mut W, fmt: Arguments<'_>) -> Result {
+    #[inline(never)]
+    fn fallback<W: Write>(output: &mut W, fmt: Arguments<'_>) -> Result {
+        write_inner::<false>(output, fmt, false)
+    }
+
+    // Only expand a complete short template when the probe folds away.
+    let simple = write_inner::<true>(output, fmt, true).is_ok();
+    if core::intrinsics::is_val_statically_known(simple) && simple {
+        write_inner::<true>(output, fmt, false)
+    } else {
+        fallback(output, fmt)
+    }
+}
+
+#[inline(always)]
+fn write_inner<const SHORT: bool>(
+    output: &mut dyn Write,
+    fmt: Arguments<'_>,
+    probe: bool,
+) -> Result {
     if let Some(s) = fmt.as_str() {
-        return output.write_str(s);
+        return if probe { Ok(()) } else { output.write_str(s) };
     }
 
     let mut template = fmt.template;
@@ -1717,7 +1737,8 @@ pub fn write_impl(output: &mut dyn Write, fmt: Arguments<'_>) -> Result {
 
     // This must match the encoding from `expand_format_args` in
     // compiler/rustc_ast_lowering/src/format.rs.
-    loop {
+    let mut step = #[inline(always)]
+    || -> result::Result<bool, Error> {
         // SAFETY: We can assume the template is valid.
         let n = unsafe {
             let n = template.read();
@@ -1725,9 +1746,12 @@ pub fn write_impl(output: &mut dyn Write, fmt: Arguments<'_>) -> Result {
             n
         };
 
+        if SHORT && n >= 0x80 && n != 0xC0 {
+            return Err(Error);
+        }
         if n == 0 {
             // End of template.
-            return Ok(());
+            return Ok(false);
         } else if n < 0x80 {
             // Literal string piece of length `n`.
 
@@ -1737,7 +1761,9 @@ pub fn write_impl(output: &mut dyn Write, fmt: Arguments<'_>) -> Result {
                 template = template.add(n as usize);
                 s
             };
-            output.write_str(s)?;
+            if !probe {
+                output.write_str(s)?;
+            }
         } else if n == 0x80 {
             // Literal string piece with a 16-bit length.
 
@@ -1755,6 +1781,9 @@ pub fn write_impl(output: &mut dyn Write, fmt: Arguments<'_>) -> Result {
             //
             // Having this as a separate case improves performance for the common case.
 
+            if probe {
+                return Ok(true);
+            }
             // SAFETY: We can assume the template only refers to arguments that exist.
             unsafe {
                 args.add(arg_index)
@@ -1811,7 +1840,18 @@ pub fn write_impl(output: &mut dyn Write, fmt: Arguments<'_>) -> Result {
             }
             arg_index += 1;
         }
+        Ok(true)
+    };
+
+    if SHORT {
+        // Up to five literal and placeholder pieces followed by the terminator.
+        if step()? && step()? && step()? && step()? && step()? && step()? {
+            return Err(Error);
+        }
+    } else {
+        while step()? {}
     }
+    Ok(())
 }
 
 /// Padding after the end of something. Returned by `Formatter::padding`.
@@ -1900,8 +1940,15 @@ impl<'a> Formatter<'a> {
     #[stable(feature = "rust1", since = "1.0.0")]
     #[cfg_attr(not(feature = "optimize_for_size"), inline)]
     pub fn pad_integral(&mut self, is_nonnegative: bool, prefix: &str, buf: &str) -> Result {
+        #[inline(never)]
+        fn unpadded(f: &mut Formatter<'_>, buf: &str) -> Result {
+            f.buf.write_str(buf)
+        }
         if is_nonnegative && self.options.width == 0 && !self.sign_plus() && !self.alternate() {
-            return self.buf.write_str(buf);
+            if core::intrinsics::is_val_statically_known(self.options.flags) {
+                return self.buf.write_str(buf);
+            }
+            return unpadded(self, buf);
         }
         self.pad_integral_slow(is_nonnegative, prefix, buf)
     }

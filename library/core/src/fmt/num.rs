@@ -133,6 +133,7 @@ macro_rules! impl_Display {
 
         #[stable(feature = "rust1", since = "1.0.0")]
         impl fmt::Display for $Unsigned {
+            #[cfg_attr(not(feature = "optimize_for_size"), inline)]
             fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
                 #[cfg(not(feature = "optimize_for_size"))]
                 {
@@ -154,6 +155,7 @@ macro_rules! impl_Display {
 
         #[stable(feature = "rust1", since = "1.0.0")]
         impl fmt::Display for $Signed {
+            #[cfg_attr(not(feature = "optimize_for_size"), inline)]
             fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
                 #[cfg(not(feature = "optimize_for_size"))]
                 {
@@ -181,6 +183,7 @@ macro_rules! impl_Display {
                 reason = "specialized method meant to only be used by `SpecToString` implementation",
                 issue = "none"
             )]
+            #[inline]
             pub unsafe fn _fmt<'a>(self, buf: &'a mut [MaybeUninit::<u8>]) -> &'a str {
                 // SAFETY: `buf` will always be big enough to contain all digits.
                 let offset = unsafe { self._fmt_inner(buf) };
@@ -188,6 +191,7 @@ macro_rules! impl_Display {
                 unsafe { slice_buffer_to_str(buf, offset) }
             }
 
+            #[inline]
             unsafe fn _fmt_inner(self, buf: &mut [MaybeUninit::<u8>]) -> usize {
                 // Count the number of bytes in buf that are not initialized.
                 let mut offset = buf.len();

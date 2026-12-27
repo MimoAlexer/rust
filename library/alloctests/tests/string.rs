@@ -265,6 +265,17 @@ fn test_write_fmt() {
     write!(out, "{:0width$} {}", 42, -7).unwrap();
     assert!(write!(out, " before {Fail} after").is_err());
     assert_eq!(out, "ab0042 -7 before ");
+
+    // Probing a short or longer template must never invoke a formatter.
+    let calls = Cell::new(0);
+    let next = fmt::from_fn(|f| {
+        calls.set(calls.get() + 1);
+        write!(f, "{}", calls.get())
+    });
+    out.clear();
+    write!(out, "a{}b{}c", next, next).unwrap();
+    write!(out, "d{}e{}f{}", next, next, next).unwrap();
+    assert_eq!(out, "a1b2cd3e4f5");
 }
 
 #[test]

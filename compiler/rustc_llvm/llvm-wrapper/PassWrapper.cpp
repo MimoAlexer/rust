@@ -69,6 +69,7 @@
 // Conditional includes prevent clang-format from fully sorting the list,
 // so if any are needed, keep them separate down here.
 #if LLVM_VERSION_GE(23, 0)
+#include "BatchTableLookups.h"
 #include "BatchTraversals.h"
 #include "ColdGrowth.h"
 #include "FoldReadOnlyScans.h"
@@ -1338,8 +1339,10 @@ extern "C" LLVMRustResult LLVMRustOptimize(
           PB.registerVectorizerStartEPCallback(
               [](FunctionPassManager &FPM, OptimizationLevel Level) {
                 if (Level == OptimizationLevel::O3) {
-                  if (EnableBatchLoops)
+                  if (EnableBatchLoops) {
                     FPM.addPass(array_reductions::ForwardArrayReduction());
+                    FPM.addPass(table_lookups::BatchTableLookups());
+                  }
                   FPM.addPass(IndependentSweeps(EnableBatchLoops));
                 }
               });

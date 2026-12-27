@@ -80,6 +80,116 @@ struct AddressExpr {
   }
 };
 
+// A cyclic integer recurrence can still have a definite value on each
+// execution. Only accept constant or noundef seeds and total arithmetic.
+bool definedIndex(Value *Index) {
+  SmallVector<Value *, 16> Work{Index};
+  SmallPtrSet<Value *, 32> Seen;
+  while (!Work.empty()) {
+    Value *V = Work.pop_back_val();
+    if (!Seen.insert(V).second || isGuaranteedNotToBeUndefOrPoison(V))
+      continue;
+    if (Seen.size() > 64 || !V->getType()->isIntegerTy(64))
+      return false;
+    if (auto *P = dyn_cast<PHINode>(V)) {
+      if (P->getNumIncomingValues() != 2)
+        return false;
+      Work.append(P->incoming_values().begin(), P->incoming_values().end());
+      continue;
+    }
+    auto *I = dyn_cast<BinaryOperator>(V);
+    if (!I || canCreateUndefOrPoison(cast<Operator>(I), false))
+      return false;
+    if (I->hasPoisonGeneratingFlags()) {
+      // Only a product of two small unsigned residues may use nowrap.
+      if (I->getOpcode() != Instruction::Mul)
+        return false;
+      for (Value *X : I->operands()) {
+        auto *R = dyn_cast<BinaryOperator>(X);
+        if (!R || R->getOpcode() != Instruction::URem)
+          return false;
+        auto *C = dyn_cast<ConstantInt>(R->getOperand(1));
+        if (!C || C->isZero() || C->getZExtValue() > (1ULL << 31))
+          return false;
+      }
+    }
+    Work.push_back(I->getOperand(0));
+    Work.push_back(I->getOperand(1));
+  }
+  return true;
+}
+
+// A completed inbounds+nuw load witnesses the allocation through its field,
+// independently of any comparison to a potentially unrelated limit.
+// Never carry the witness across a call, lifetime or synchronization
+// boundary, nor when the table base changes.
+bool witnessRange(Loop &L, GetElementPtrInst &G, const DominatorTree &DT,
+                  SmallPtrSetImpl<BasicBlock *> &Kills) {
+  auto *Read = dyn_cast<LoadInst>(G.getPointerOperand());
+  if (!Read || !Read->isSimple() || Read->getParent() != G.getParent() ||
+      !isa<AllocaInst>(getUnderlyingObject(Read->getPointerOperand())) ||
+      !L.isLoopInvariant(Read->getPointerOperand()) || !L.isInnermost() ||
+      L.getNumBlocks() > 24 || !L.getLoopLatch() ||
+      (G.getParent() != L.getHeader() &&
+       G.getParent()->getSinglePredecessor() != L.getHeader()) ||
+      !DT.dominates(&G, L.getLoopLatch()->getTerminator()) ||
+      !definedIndex(G.getOperand(1)))
+    return false;
+  for (auto *BB : L.blocks()) {
+    if (BB->isEHPad() || BB->hasAddressTaken())
+      return false;
+    for (auto &I : *BB) {
+      if (auto *S = dyn_cast<StoreInst>(&I); S && S->isSimple())
+        continue;
+      if (auto *LD = dyn_cast<LoadInst>(&I); LD && LD->isSimple())
+        continue;
+      if (auto *Intr = dyn_cast<IntrinsicInst>(&I)) {
+        auto ID = Intr->getIntrinsicID();
+        if (ID == Intrinsic::assume && !Intr->hasOperandBundles())
+          continue;
+        if (ID == Intrinsic::experimental_noalias_scope_decl)
+          continue;
+        if (ID == Intrinsic::memcpy && !cast<MemCpyInst>(Intr)->isVolatile())
+          continue;
+      }
+      if (I.mayReadOrWriteMemory() || isa<CallBase, FenceInst>(I))
+        Kills.insert(BB);
+    }
+  }
+  return !Kills.contains(G.getParent());
+}
+
+Value *boundedHint(Loop &L, IRBuilder<> &B, Value *Base, Value *Index,
+                   Value *Next, const SmallPtrSetImpl<BasicBlock *> &Kills) {
+  DenseMap<BasicBlock *, PHINode *> Incoming;
+  DenseMap<BasicBlock *, Value *> Outgoing;
+  for (auto *BB : L.blocks()) {
+    auto *Phi =
+        PHINode::Create(Index->getType(), pred_size(BB), "extent", BB->begin());
+    Incoming[BB] = Phi;
+    Outgoing[BB] =
+        Kills.contains(BB) ? static_cast<Value *>(B.getInt64(0)) : Phi;
+  }
+  auto *Previous =
+      PHINode::Create(Base->getType(), 2, "previous", L.getHeader()->begin());
+  Previous->addIncoming(
+      ConstantPointerNull::get(cast<PointerType>(Base->getType())),
+      L.getLoopPredecessor());
+  Previous->addIncoming(Base, L.getLoopLatch());
+  auto *Block = B.GetInsertBlock();
+  auto *Prior = B.CreateSelect(B.CreateICmpEQ(Previous, Base), Incoming[Block],
+                               B.getInt64(0));
+  // Index is itself witnessed by the immediately following load. The hint uses
+  // the same constant field offset, so every smaller record is in range too.
+  auto *High = B.CreateSelect(B.CreateICmpULT(Prior, Index), Index, Prior);
+  Outgoing[Block] = High;
+  for (auto *BB : L.blocks())
+    for (auto *Pred : predecessors(BB))
+      Incoming[BB]->addIncoming(
+          L.contains(Pred) ? Outgoing.lookup(Pred) : B.getInt64(0), Pred);
+  return B.CreateSelect(B.CreateICmpULT(Next, High), Next, Index);
+}
+
 bool prefetchIndex(GetElementPtrInst &G, Loop &L, const DominatorTree &DT) {
   if (!G.getType()->isPointerTy() ||
       !G.getPointerOperand()->getType()->isPointerTy() ||
@@ -87,27 +197,31 @@ bool prefetchIndex(GetElementPtrInst &G, Loop &L, const DominatorTree &DT) {
       !G.hasNoUnsignedWrap())
     return false;
   auto *Index = dyn_cast<BinaryOperator>(G.getOperand(1));
-  if (!Index || !Index->getType()->isIntegerTy(64) ||
-      Index->getOpcode() != Instruction::And)
+  if (!Index || !Index->getType()->isIntegerTy(64))
     return false;
-
-  // Require a direct allocation result and a mask that bounds the offset of
-  // every possible prediction, independent of any dynamic loop or index guard.
-  auto *Base = dyn_cast<CallInst>(G.getPointerOperand());
-  auto *Mask = dyn_cast<ConstantInt>(Index->getOperand(1));
+  auto *Base = G.getPointerOperand();
+  auto *Bound = dyn_cast<ConstantInt>(Index->getOperand(1));
   const auto &DL = G.getModule()->getDataLayout();
   TypeSize Size = DL.getTypeAllocSize(G.getSourceElementType());
-  if (!Base || !Base->getCalledFunction() ||
-      !Base->hasRetAttr(Attribute::NoAlias) ||
-      (Base->getCalledFunction()->getAttributes().getAllocKind() &
-       AllocFnKind::Alloc) == AllocFnKind::Unknown ||
-      !Mask || Mask->getZExtValue() < 65536 || Size.isScalable() || !Size ||
-      Size > 64 ||
-      Mask->getZExtValue() >=
-          Base->getRetDereferenceableOrNullBytes() / Size.getFixedValue() ||
+  if (!Bound || Size.isScalable() || !Size || Size > 64 ||
       !isGuaranteedNotToBeUndefOrPoison(Base) ||
       !isKnownNonZero(Base, SimplifyQuery(DL, &DT, nullptr, &G)))
     return false;
+  bool Dynamic = Index->getOpcode() == Instruction::UDiv;
+  if (Dynamic) {
+    if (Bound->getZExtValue() < 4096)
+      return false;
+  } else {
+    auto *Alloc = dyn_cast<CallInst>(Base);
+    if (Index->getOpcode() != Instruction::And ||
+        Bound->getZExtValue() < 65536 || !Alloc ||
+        !Alloc->getCalledFunction() || !Alloc->hasRetAttr(Attribute::NoAlias) ||
+        (Alloc->getCalledFunction()->getAttributes().getAllocKind() &
+         AllocFnKind::Alloc) == AllocFnKind::Unknown ||
+        Bound->getZExtValue() >=
+            Alloc->getRetDereferenceableOrNullBytes() / Size.getFixedValue())
+      return false;
+  }
 
   // The original load witnesses that the allocation is live here. Its
   // address must be in the same record, with no intervening effects.
@@ -176,11 +290,15 @@ bool prefetchIndex(GetElementPtrInst &G, Loop &L, const DominatorTree &DT) {
       llvm::find(Expr.Ops, Step) - Expr.Ops.begin() > 7)
     return false;
 
+  SmallPtrSet<BasicBlock *, 16> Kills;
+  if (Dynamic && (Phis.size() != 1 || !witnessRange(L, G, DT, Kills)))
+    return false;
+
   // Keep the prediction independent of the actual recurrence. Only the
   // non-faulting prefetch observes its values; no load or check is moved.
   IRBuilder<> B(Init->getTerminator());
   Value *Ahead = B.CreateFreeze(Seed);
-  for (unsigned i = 0; i < 12; ++i)
+  for (unsigned i = 0; i < (Dynamic ? 16u : 12u); ++i)
     Ahead = Expr.evaluate(B, Ahead, Step);
   SmallDenseMap<Value *, Value *, 4> M;
   M[Seed] = Ahead;
@@ -195,7 +313,11 @@ bool prefetchIndex(GetElementPtrInst &G, Loop &L, const DominatorTree &DT) {
 
   B.SetInsertPoint(&G);
   Value *Next = Expr.evaluate(B, M[Expr.State], Index);
+  if (Dynamic)
+    Next = boundedHint(L, B, Base, Index, Next, Kills);
   auto *Addr = B.CreateGEP(G.getSourceElementType(), Base, Next);
+  if (Dynamic && Offset)
+    Addr = B.CreatePtrAdd(Addr, B.getInt64(Offset));
   B.CreateIntrinsic(Intrinsic::prefetch, {Addr->getType()},
                     {Addr, B.getInt32(0), B.getInt32(3), B.getInt32(1)});
   return true;

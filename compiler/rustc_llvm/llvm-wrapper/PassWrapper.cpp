@@ -4,6 +4,7 @@
 #include "llvm-c/Support.h"
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/DenseSet.h"
+#include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Analysis/InlineCost.h"
 #include "llvm/Analysis/Lint.h"
@@ -66,6 +67,9 @@
 // Conditional includes prevent clang-format from fully sorting the list,
 // so if any are needed, keep them separate down here.
 #if LLVM_VERSION_GE(23, 0)
+#include "BatchTraversals.h"
+#include "FoldReadOnlyScans.h"
+#include "FoldRepeatedReductions.h"
 #include "IndependentSweeps.h"
 #endif
 
@@ -687,13 +691,17 @@ void LLVMSelfProfileInitializeCallbacks(
 
 #if LLVM_VERSION_GE(23, 0)
 namespace {
+cl::opt<bool> EnableBatchLoops(
+    "rust-batch-loops", cl::Hidden, cl::init(false),
+    cl::desc("Batch independent traversals and fold repeated reductions at -O3"));
+
 cl::opt<bool> EnableIndependentSweeps(
     "rust-tile-sweeps", cl::Hidden, cl::init(false),
     cl::desc("Tile independent repeated array traversals at -O3"));
 
-cl::opt<bool> EnablePeelRecursion(
-    "rust-peel-recursion", cl::Hidden, cl::init(false),
-    cl::desc("Inline one level of small direct recursive calls at -O3"));
+cl::opt<bool>
+    EnablePeelRecursion("rust-peel-recursion", cl::Hidden, cl::init(false),
+                        cl::desc("Peel small direct recursive calls at -O3"));
 
 bool peelRecursion(Function &F) {
   if (!F.hasLocalLinkage() || F.isDeclaration() || F.doesNotRecurse() ||
@@ -717,11 +725,13 @@ bool peelRecursion(Function &F) {
       return false;
   }
 
+  bool HasStore = false;
   SmallVector<WeakTrackingVH, 4> Sites;
   for (BasicBlock &BB : F) {
     if (BB.hasAddressTaken() || BB.isEHPad())
       return false;
     for (Instruction &I : BB) {
+      HasStore |= isa<StoreInst>(I);
       if (isa<AllocaInst>(I) || isa<IndirectBrInst>(I))
         return false;
       if (!isa<CallBase>(I))
@@ -737,22 +747,49 @@ bool peelRecursion(Function &F) {
   if (Sites.empty() || Sites.size() * Cost > 256)
     return false;
 
-  // Every site sees the same unexpanded body. Its recursive calls still
-  // target F, so no additional recursion level is visited during this pass.
+  // Straight-line sibling calls can share their exit tests after inlining.
+  // Keep the original depth for read-only traversals and conditional calls.
+  bool Paired = false;
+  if (HasStore && Sites.size() == 2) {
+    auto *First = cast<CallInst>(Sites[0]);
+    auto *Second = cast<CallInst>(Sites[1]);
+    Paired = First->getParent() == Second->getParent() &&
+             llvm::equal(First->args(), Second->args());
+  }
+  unsigned Levels = Paired ? 3 : 1;
+  unsigned Budget = Paired ? 2 + 4 + 8 : Sites.size();
+
+  // Expand whole levels from the original, unexpanded body.
   ValueToValueMapTy Map;
   Function *Body = CloneFunction(&F, Map);
   bool Changed = false;
   if (isInlineViable(*Body).isSuccess()) {
-    for (auto &Site : Sites) {
-      auto *C = dyn_cast_or_null<CallInst>(static_cast<Value *>(Site));
-      if (!C || C->getFunction() != &F || C->getCalledFunction() != &F)
-        continue;
-      C->setCalledFunction(Body);
-      InlineFunctionInfo IFI;
-      if (InlineFunction(*C, IFI).isSuccess())
+    while (Levels && !Sites.empty() && Sites.size() <= Budget) {
+      --Levels;
+      Budget -= Sites.size();
+      SmallVector<WeakTrackingVH, 4> Next;
+      for (auto &Site : Sites) {
+        auto *C = dyn_cast_or_null<CallInst>(static_cast<Value *>(Site));
+        if (!C || C->getFunction() != &F || C->getCalledFunction() != &F)
+          continue;
+        C->setCalledFunction(Body);
+        InlineFunctionInfo IFI;
+        if (!InlineFunction(*C, IFI).isSuccess()) {
+          C->setCalledFunction(&F);
+          continue;
+        }
         Changed = true;
-      else
-        C->setCalledFunction(&F);
+        if (!Levels)
+          continue;
+        for (auto *Call : IFI.InlinedCallSites) {
+          auto *New = dyn_cast<CallInst>(Call);
+          if (New && New->getCalledFunction() == &F && !New->isNoInline() &&
+              !New->isMustTailCall() && !New->cannotDuplicate() &&
+              !New->isConvergent() && !New->hasOperandBundles())
+            Next.emplace_back(New);
+        }
+      }
+      Sites = std::move(Next);
     }
   }
   Body->eraseFromParent();
@@ -1129,7 +1166,7 @@ extern "C" LLVMRustResult LLVMRustOptimize(
       if (OptLevel == OptimizationLevel::O3 &&
           OptStage == LLVMRustOptStage::PreLinkNoLTO && !PGOOpt &&
           !InstrumentCoverage) {
-        if (EnablePeelRecursion) {
+        if (EnablePeelRecursion || EnableBatchLoops) {
           PB.registerOptimizerEarlyEPCallback([](ModulePassManager &MPM,
                                                  OptimizationLevel Level,
                                                  ThinOrFullLTOPhase Phase) {
@@ -1138,12 +1175,28 @@ extern "C" LLVMRustResult LLVMRustOptimize(
               MPM.addPass(PeelRecursion());
           });
         }
-        if (EnableIndependentSweeps) {
+        if (EnableBatchLoops) {
+          PB.registerLateLoopOptimizationsEPCallback(
+              [](LoopPassManager &LPM, OptimizationLevel Level) {
+                if (Level == OptimizationLevel::O3) {
+                  LPM.addPass(FoldReadOnlyScans());
+                  LPM.addPass(fold_reductions::FoldRepeatedReductions());
+                }
+              });
+          PB.registerOptimizerLastEPCallback([](ModulePassManager &MPM,
+                                                OptimizationLevel Level,
+                                                ThinOrFullLTOPhase Phase) {
+            if (Level == OptimizationLevel::O3 &&
+                Phase == ThinOrFullLTOPhase::None)
+              MPM.addPass(traversals::BatchTraversals());
+          });
+        }
+        if (EnableIndependentSweeps || EnableBatchLoops) {
           // Unrolling can obscure the single record stride needed for tiling.
           PB.registerVectorizerStartEPCallback(
               [](FunctionPassManager &FPM, OptimizationLevel Level) {
                 if (Level == OptimizationLevel::O3)
-                  FPM.addPass(IndependentSweeps());
+                  FPM.addPass(IndependentSweeps(EnableBatchLoops));
               });
         }
       }

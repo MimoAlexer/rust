@@ -27,3 +27,26 @@ fn walk(data: &[u32], n: u32) -> u64 {
 pub fn root(data: &[u32], n: u32) -> u64 {
     walk(data, n)
 }
+
+// CHECK-LABEL: define internal {{.*}}@{{.*}}6append(
+// normal-COUNT-2: call {{.*}}6append(
+// peel-COUNT-16: call {{.*}}6append(
+// never-COUNT-2: call {{.*}}6append(
+// CHECK-NOT: call {{.*}}6append(
+#[cfg_attr(never, inline(never))]
+fn append(state: &mut u32, depth: u32) -> u32 {
+    if depth == 0 {
+        *state += 1;
+        return *state;
+    }
+    let left = append(state, depth - 1);
+    let right = append(state, depth - 1);
+    *state = left ^ right;
+    left + right
+}
+
+// CHECK-LABEL: @write_root(
+#[no_mangle]
+pub fn write_root(state: &mut u32, depth: u32) -> u32 {
+    append(state, depth)
+}

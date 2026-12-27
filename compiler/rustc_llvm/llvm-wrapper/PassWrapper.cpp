@@ -65,6 +65,9 @@
 
 // Conditional includes prevent clang-format from fully sorting the list,
 // so if any are needed, keep them separate down here.
+#if LLVM_VERSION_GE(23, 0)
+#include "IndependentSweeps.h"
+#endif
 
 using namespace llvm;
 
@@ -684,6 +687,10 @@ void LLVMSelfProfileInitializeCallbacks(
 
 #if LLVM_VERSION_GE(23, 0)
 namespace {
+cl::opt<bool> EnableIndependentSweeps(
+    "rust-tile-sweeps", cl::Hidden, cl::init(false),
+    cl::desc("Tile independent repeated array traversals at -O3"));
+
 cl::opt<bool> EnablePeelRecursion(
     "rust-peel-recursion", cl::Hidden, cl::init(false),
     cl::desc("Inline one level of small direct recursive calls at -O3"));
@@ -1119,16 +1126,28 @@ extern "C" LLVMRustResult LLVMRustOptimize(
       PB.registerPipelineStartEPCallback(PipelineStartEPCallback);
       PB.registerOptimizerLastEPCallback(OptimizerLastEPCallback);
 #if LLVM_VERSION_GE(23, 0)
-      if (EnablePeelRecursion && OptLevel == OptimizationLevel::O3 &&
+      if (OptLevel == OptimizationLevel::O3 &&
           OptStage == LLVMRustOptStage::PreLinkNoLTO && !PGOOpt &&
           !InstrumentCoverage) {
-        PB.registerOptimizerEarlyEPCallback([](ModulePassManager &MPM,
-                                               OptimizationLevel Level,
-                                               ThinOrFullLTOPhase Phase) {
-          if (Level == OptimizationLevel::O3 &&
-              Phase == ThinOrFullLTOPhase::None)
-            MPM.addPass(PeelRecursion());
-        });
+        if (EnablePeelRecursion) {
+          PB.registerOptimizerEarlyEPCallback([](ModulePassManager &MPM,
+                                                 OptimizationLevel Level,
+                                                 ThinOrFullLTOPhase Phase) {
+            if (Level == OptimizationLevel::O3 &&
+                Phase == ThinOrFullLTOPhase::None)
+              MPM.addPass(PeelRecursion());
+          });
+        }
+        if (EnableIndependentSweeps) {
+          PB.registerOptimizerLastEPCallback([](ModulePassManager &MPM,
+                                                OptimizationLevel Level,
+                                                ThinOrFullLTOPhase Phase) {
+            if (Level == OptimizationLevel::O3 &&
+                Phase == ThinOrFullLTOPhase::None)
+              MPM.addPass(
+                  createModuleToFunctionPassAdaptor(IndependentSweeps()));
+          });
+        }
       }
 #endif
 

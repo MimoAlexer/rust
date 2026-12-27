@@ -70,12 +70,15 @@
 // so if any are needed, keep them separate down here.
 #if LLVM_VERSION_GE(23, 0)
 #include "BatchTraversals.h"
-#include "ScanTraversals.h"
+#include "ColdGrowth.h"
 #include "FoldReadOnlyScans.h"
 #include "FoldRepeatedReductions.h"
+#include "ForwardArrayReduction.h"
 #include "IndependentSweeps.h"
 #include "PackedByteSums.h"
 #include "PrefetchIndices.h"
+#include "ScanTraversals.h"
+#include "WorklistPrefetch.h"
 #endif
 
 using namespace llvm;
@@ -1292,8 +1295,10 @@ extern "C" LLVMRustResult LLVMRustOptimize(
               [](ModulePassManager &MPM, OptimizationLevel Level,
                  ThinOrFullLTOPhase Phase) {
                 if (Level == OptimizationLevel::O3 &&
-                    Phase == ThinOrFullLTOPhase::None)
+                    Phase == ThinOrFullLTOPhase::None) {
                   MPM.addPass(traversals::ScanTraversals());
+                  MPM.addPass(ColdGrowth());
+                }
               });
         }
         if (EnablePeelRecursion || EnableBatchLoops) {
@@ -1320,6 +1325,8 @@ extern "C" LLVMRustResult LLVMRustOptimize(
             if (Level == OptimizationLevel::O3 &&
                 Phase == ThinOrFullLTOPhase::None) {
               MPM.addPass(traversals::BatchTraversals());
+              MPM.addPass(createModuleToFunctionPassAdaptor(
+                  worklist_prefetch::WorklistPrefetch()));
               MPM.addPass(createModuleToFunctionPassAdaptor(PrefetchIndices()));
               MPM.addPass(createModuleToFunctionPassAdaptor(
                   byte_sums::PackedByteSums()));
@@ -1330,8 +1337,11 @@ extern "C" LLVMRustResult LLVMRustOptimize(
           // Unrolling can obscure the single record stride needed for tiling.
           PB.registerVectorizerStartEPCallback(
               [](FunctionPassManager &FPM, OptimizationLevel Level) {
-                if (Level == OptimizationLevel::O3)
+                if (Level == OptimizationLevel::O3) {
+                  if (EnableBatchLoops)
+                    FPM.addPass(array_reductions::ForwardArrayReduction());
                   FPM.addPass(IndependentSweeps(EnableBatchLoops));
+                }
               });
         }
       }

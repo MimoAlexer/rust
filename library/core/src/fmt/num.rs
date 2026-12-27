@@ -97,7 +97,7 @@ macro_rules! impl_Debug {
 }
 
 // The string of all two-digit numbers in range 00..99 is used as a lookup table.
-static DECIMAL_PAIRS: &[u8; 200] = b"\
+static DECIMAL_PAIRS: [u8; 200] = *b"\
       0001020304050607080910111213141516171819\
       2021222324252627282930313233343536373839\
       4041424344454647484950515253545556575859\
@@ -115,7 +115,7 @@ unsafe fn slice_buffer_to_str(buf: &[MaybeUninit<u8>], offset: usize) -> &str {
     // SAFETY: `offset` is always included between 0 and `buf`'s length.
     let written = unsafe { buf.get_unchecked(offset..) };
     // SAFETY: (`assume_init_ref`) All buf content since offset is set.
-    // SAFETY: (`from_utf8_unchecked`) Writes use ASCII from the lookup table exclusively.
+    // SAFETY: (`from_utf8_unchecked`) Every written digit is ASCII.
     unsafe { str::from_utf8_unchecked(written.assume_init_ref()) }
 }
 
@@ -247,11 +247,7 @@ macro_rules! impl_Display {
                     unsafe { core::hint::assert_unchecked(offset <= buf.len()) }
                     offset -= 1;
 
-                    // Either the compiler sees that remain < 10, or it prevents
-                    // a boundary check up next.
-                    let last = (remain & 15) as usize;
-                    buf[offset].write(DECIMAL_PAIRS[last * 2 + 1]);
-                    // not used: remain = 0;
+                    buf[offset].write(b'0' + remain as u8);
                 }
 
                 offset
@@ -760,11 +756,7 @@ impl u128 {
             unsafe { core::hint::assert_unchecked(offset <= buf.len()) }
             offset -= 1;
 
-            // Either the compiler sees that remain < 10, or it prevents
-            // a boundary check up next.
-            let last = (remain & 15) as usize;
-            buf[offset].write(DECIMAL_PAIRS[last * 2 + 1]);
-            // not used: remain = 0;
+            buf[offset].write(b'0' + remain as u8);
         }
         offset
     }

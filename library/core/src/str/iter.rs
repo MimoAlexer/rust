@@ -1279,7 +1279,7 @@ pub struct SplitWhitespace<'a> {
     pub(super) remaining: Option<&'a str>,
     // Bit i marks whitespace at byte i of the remaining ASCII prefix.
     #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-    pub(super) separators: u16,
+    pub(super) separators: u64,
 }
 
 /// An iterator over the non-ASCII-whitespace substrings of a string,
@@ -1312,53 +1312,58 @@ pub struct SplitInclusive<'a, P: Pattern>(pub(super) SplitInternal<'a, P>);
 impl<'a> Iterator for SplitWhitespace<'a> {
     type Item = &'a str;
 
-    #[inline]
+    #[inline(always)]
     fn next(&mut self) -> Option<&'a str> {
         let s = self.remaining.take()?;
         #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
         {
-            use crate::simd::cmp::{SimdPartialEq, SimdPartialOrd};
-            use crate::simd::u8x16;
+            #[inline(never)]
+            fn separators<const N: usize>(chunk: &[u8; N]) -> u64 {
+                use crate::simd::Simd;
+                use crate::simd::cmp::{SimdPartialEq, SimdPartialOrd};
 
-            if self.separators == 0
-                && let Some(chunk) = s.as_bytes().first_chunk::<16>()
-                && chunk.is_ascii()
-            {
-                let v = u8x16::from_array(*chunk);
+                let v = Simd::from_array(*chunk);
+                let spaces = v.simd_eq(Simd::splat(b' '));
                 // Unicode whitespace includes vertical tab in addition to ASCII whitespace.
-                let spaces = v.simd_eq(u8x16::splat(b' '));
-                let controls = (v - u8x16::splat(9)).simd_lt(u8x16::splat(5));
-                self.separators = (spaces | controls).to_bitmask() as u16;
+                let controls = (v - Simd::splat(9)).simd_lt(Simd::splat(5));
+                // Only cache separators before the first non-ASCII byte. Beyond it we
+                // need the scalar path to recognize Unicode whitespace.
+                let high = v.simd_ge(Simd::splat(128)).to_bitmask();
+                (spaces | controls).to_bitmask() & (!high & high.wrapping_sub(1))
+            }
+
+            let mut mask = self.separators;
+            if mask == 0 {
+                let Some(prefix) = s.as_bytes().first_chunk::<16>() else {
+                    return self.next_scalar(s);
+                };
+                if !prefix.is_ascii() {
+                    return self.next_scalar(s);
+                }
+                mask = match s.as_bytes().first_chunk::<64>() {
+                    Some(chunk) => separators(chunk),
+                    None => separators(prefix),
+                };
             }
 
             // Clear leading separators to find the first complete word in the block.
-            let mask = self.separators;
             let after = mask & mask.wrapping_add(1);
             if after != 0 {
-                let start = mask.trailing_ones() as usize;
                 let end = after.trailing_zeros() as usize;
                 self.remaining = Some(&s[end + 1..]);
-                // Shift in two steps to avoid shifting a u16 by 16 for a final-lane match.
+                // Shift in two steps to avoid shifting by 64 for a final-lane match.
                 self.separators = (after >> 1) >> end;
-                return Some(&s[start..end]);
+                let word = &s[..end];
+                return Some(if mask & 1 == 0 {
+                    word
+                } else {
+                    &word[mask.trailing_ones() as usize..]
+                });
             }
             self.separators = 0;
         }
 
-        let mut chars = s.chars();
-        let mut word = s;
-        while chars.next()?.is_whitespace() {
-            word = chars.as_str();
-        }
-        let mut tail = chars.as_str();
-        while let Some(c) = chars.next() {
-            if c.is_whitespace() {
-                self.remaining = Some(chars.as_str());
-                return Some(&word[..word.len() - tail.len()]);
-            }
-            tail = chars.as_str();
-        }
-        Some(word)
+        self.next_scalar(s)
     }
 
     #[inline]
@@ -1398,6 +1403,24 @@ impl<'a> DoubleEndedIterator for SplitWhitespace<'a> {
 impl FusedIterator for SplitWhitespace<'_> {}
 
 impl<'a> SplitWhitespace<'a> {
+    #[inline]
+    fn next_scalar(&mut self, s: &'a str) -> Option<&'a str> {
+        let mut chars = s.chars();
+        let mut word = s;
+        while chars.next()?.is_whitespace() {
+            word = chars.as_str();
+        }
+        let mut tail = chars.as_str();
+        while let Some(c) = chars.next() {
+            if c.is_whitespace() {
+                self.remaining = Some(chars.as_str());
+                return Some(&word[..word.len() - tail.len()]);
+            }
+            tail = chars.as_str();
+        }
+        Some(word)
+    }
+
     /// Returns remainder of the split string
     ///
     /// # Examples

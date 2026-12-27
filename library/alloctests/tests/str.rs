@@ -1541,7 +1541,7 @@ fn test_split_whitespace() {
 
 #[test]
 fn split_whitespace_across_blocks() {
-    for n in 0..=32 {
+    for n in 0..=64 {
         let text = format!("{}abc\x0bde  f\tg h i j k l m n o p\u{2009}q", " ".repeat(n));
         let mut words = text.split_whitespace();
         assert_eq!(words.next(), Some("abc"));
@@ -1549,6 +1549,16 @@ fn split_whitespace_across_blocks() {
         assert_eq!(words.next_back(), Some("q"));
         assert_eq!(words.next_back(), Some("p"));
         assert!(words.eq(["f", "g", "h", "i", "j", "k", "l", "m", "n", "o"]));
+    }
+}
+
+#[test]
+fn split_whitespace_before_non_ascii() {
+    let suffix = "d".repeat(64);
+    for n in 16..=64 {
+        let word = "a".repeat(n);
+        let text = format!("{word}\u{2009}b c {suffix}");
+        assert!(text.split_whitespace().eq([word.as_str(), "b", "c", suffix.as_str()]));
     }
 }
 

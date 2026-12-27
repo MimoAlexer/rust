@@ -3619,9 +3619,18 @@ impl fmt::Write for String {
     }
 
     #[cfg(not(feature = "optimize_for_size"))]
-    #[inline(always)]
+    #[inline]
     fn write_fmt(&mut self, args: fmt::Arguments<'_>) -> fmt::Result {
-        fmt::write_impl(self, args)
+        #[inline(never)]
+        fn write_args(out: &mut String, args: fmt::Arguments<'_>) -> fmt::Result {
+            fmt::write_impl(out, args)
+        }
+
+        if let Some(s) = args.as_statically_known_str() {
+            self.write_str(s)
+        } else {
+            write_args(self, args)
+        }
     }
 }
 

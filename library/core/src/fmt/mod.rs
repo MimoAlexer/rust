@@ -1696,36 +1696,16 @@ pub trait UpperExp: PointeeSized {
 /// [`write!`]: crate::write!
 #[stable(feature = "rust1", since = "1.0.0")]
 pub fn write(output: &mut dyn Write, fmt: Arguments<'_>) -> Result {
-    write_inner::<false>(output, fmt, false)
+    write_impl(output, fmt)
 }
 
-// Expose short, statically known templates to constant propagation.
+// Allow alloc to specialize the template loop for String without inlining it at every call site.
 #[doc(hidden)]
 #[unstable(feature = "fmt_internals", reason = "internal to standard library", issue = "none")]
 #[inline(always)]
-pub fn write_impl<W: Write>(output: &mut W, fmt: Arguments<'_>) -> Result {
-    #[inline(never)]
-    fn fallback<W: Write>(output: &mut W, fmt: Arguments<'_>) -> Result {
-        write_inner::<false>(output, fmt, false)
-    }
-
-    // Only expand a complete short template when the probe folds away.
-    let simple = write_inner::<true>(output, fmt, true).is_ok();
-    if core::intrinsics::is_val_statically_known(simple) && simple {
-        write_inner::<true>(output, fmt, false)
-    } else {
-        fallback(output, fmt)
-    }
-}
-
-#[inline(always)]
-fn write_inner<const SHORT: bool>(
-    output: &mut dyn Write,
-    fmt: Arguments<'_>,
-    probe: bool,
-) -> Result {
+pub fn write_impl(output: &mut dyn Write, fmt: Arguments<'_>) -> Result {
     if let Some(s) = fmt.as_str() {
-        return if probe { Ok(()) } else { output.write_str(s) };
+        return output.write_str(s);
     }
 
     let mut template = fmt.template;
@@ -1737,8 +1717,7 @@ fn write_inner<const SHORT: bool>(
 
     // This must match the encoding from `expand_format_args` in
     // compiler/rustc_ast_lowering/src/format.rs.
-    let mut step = #[inline(always)]
-    || -> result::Result<bool, Error> {
+    loop {
         // SAFETY: We can assume the template is valid.
         let n = unsafe {
             let n = template.read();
@@ -1746,12 +1725,9 @@ fn write_inner<const SHORT: bool>(
             n
         };
 
-        if SHORT && n >= 0x80 && n != 0xC0 {
-            return Err(Error);
-        }
         if n == 0 {
             // End of template.
-            return Ok(false);
+            return Ok(());
         } else if n < 0x80 {
             // Literal string piece of length `n`.
 
@@ -1761,9 +1737,7 @@ fn write_inner<const SHORT: bool>(
                 template = template.add(n as usize);
                 s
             };
-            if !probe {
-                output.write_str(s)?;
-            }
+            output.write_str(s)?;
         } else if n == 0x80 {
             // Literal string piece with a 16-bit length.
 
@@ -1781,9 +1755,6 @@ fn write_inner<const SHORT: bool>(
             //
             // Having this as a separate case improves performance for the common case.
 
-            if probe {
-                return Ok(true);
-            }
             // SAFETY: We can assume the template only refers to arguments that exist.
             unsafe {
                 args.add(arg_index)
@@ -1840,18 +1811,7 @@ fn write_inner<const SHORT: bool>(
             }
             arg_index += 1;
         }
-        Ok(true)
-    };
-
-    if SHORT {
-        // Up to five literal and placeholder pieces followed by the terminator.
-        if step()? && step()? && step()? && step()? && step()? && step()? {
-            return Err(Error);
-        }
-    } else {
-        while step()? {}
     }
-    Ok(())
 }
 
 /// Padding after the end of something. Returned by `Formatter::padding`.

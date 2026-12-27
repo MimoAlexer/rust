@@ -1277,6 +1277,9 @@ impl FusedIterator for LinesAny<'_> {}
 #[derive(Clone, Debug)]
 pub struct SplitWhitespace<'a> {
     pub(super) remaining: Option<&'a str>,
+    // Bit i marks whitespace at byte i of the remaining ASCII prefix.
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    pub(super) separators: u16,
 }
 
 /// An iterator over the non-ASCII-whitespace substrings of a string,
@@ -1312,6 +1315,36 @@ impl<'a> Iterator for SplitWhitespace<'a> {
     #[inline]
     fn next(&mut self) -> Option<&'a str> {
         let s = self.remaining.take()?;
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+        {
+            use crate::simd::cmp::{SimdPartialEq, SimdPartialOrd};
+            use crate::simd::u8x16;
+
+            if self.separators == 0
+                && let Some(chunk) = s.as_bytes().first_chunk::<16>()
+                && chunk.is_ascii()
+            {
+                let v = u8x16::from_array(*chunk);
+                // Unicode whitespace includes vertical tab in addition to ASCII whitespace.
+                let spaces = v.simd_eq(u8x16::splat(b' '));
+                let controls = (v - u8x16::splat(9)).simd_lt(u8x16::splat(5));
+                self.separators = (spaces | controls).to_bitmask() as u16;
+            }
+
+            // Clear leading separators to find the first complete word in the block.
+            let mask = self.separators;
+            let after = mask & mask.wrapping_add(1);
+            if after != 0 {
+                let start = mask.trailing_ones() as usize;
+                let end = after.trailing_zeros() as usize;
+                self.remaining = Some(&s[end + 1..]);
+                // Shift in two steps to avoid shifting a u16 by 16 for a final-lane match.
+                self.separators = (after >> 1) >> end;
+                return Some(&s[start..end]);
+            }
+            self.separators = 0;
+        }
+
         let mut chars = s.chars();
         let mut word = s;
         while chars.next()?.is_whitespace() {
@@ -1339,6 +1372,11 @@ impl<'a> DoubleEndedIterator for SplitWhitespace<'a> {
     #[inline]
     fn next_back(&mut self) -> Option<&'a str> {
         let s = self.remaining.take()?;
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+        {
+            self.separators = 0;
+        }
+
         let mut chars = s.chars();
         let mut word = s;
         while chars.next_back()?.is_whitespace() {

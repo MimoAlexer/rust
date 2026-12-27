@@ -1229,7 +1229,11 @@ impl str {
     #[rustc_diagnostic_item = "str_split_whitespace"]
     #[inline]
     pub fn split_whitespace(&self) -> SplitWhitespace<'_> {
-        SplitWhitespace { remaining: Some(self) }
+        SplitWhitespace {
+            remaining: Some(self),
+            #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+            separators: 0,
+        }
     }
 
     /// Splits a string slice by ASCII whitespace.

@@ -1696,6 +1696,14 @@ pub trait UpperExp: PointeeSized {
 /// [`write!`]: crate::write!
 #[stable(feature = "rust1", since = "1.0.0")]
 pub fn write(output: &mut dyn Write, fmt: Arguments<'_>) -> Result {
+    write_impl(output, fmt)
+}
+
+// Allow alloc to specialize the template loop for String without inlining it at every call site.
+#[doc(hidden)]
+#[unstable(feature = "fmt_internals", reason = "internal to standard library", issue = "none")]
+#[inline(always)]
+pub fn write_impl(output: &mut dyn Write, fmt: Arguments<'_>) -> Result {
     if let Some(s) = fmt.as_str() {
         return output.write_str(s);
     }

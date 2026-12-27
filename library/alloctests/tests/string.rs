@@ -249,6 +249,25 @@ fn test_push_bytes() {
 }
 
 #[test]
+fn test_write_fmt() {
+    use std::fmt::{self, Write};
+
+    struct Fail;
+    impl fmt::Display for Fail {
+        fn fmt(&self, _: &mut fmt::Formatter<'_>) -> fmt::Result {
+            Err(fmt::Error)
+        }
+    }
+
+    let mut out = String::from("a");
+    write!(out, "b").unwrap();
+    let width = 4;
+    write!(out, "{:0width$} {}", 42, -7).unwrap();
+    assert!(write!(out, " before {Fail} after").is_err());
+    assert_eq!(out, "ab0042 -7 before ");
+}
+
+#[test]
 fn test_push_str() {
     let mut s = String::new();
     s.push_str("");

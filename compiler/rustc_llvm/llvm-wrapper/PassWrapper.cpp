@@ -1139,14 +1139,12 @@ extern "C" LLVMRustResult LLVMRustOptimize(
           });
         }
         if (EnableIndependentSweeps) {
-          PB.registerOptimizerLastEPCallback([](ModulePassManager &MPM,
-                                                OptimizationLevel Level,
-                                                ThinOrFullLTOPhase Phase) {
-            if (Level == OptimizationLevel::O3 &&
-                Phase == ThinOrFullLTOPhase::None)
-              MPM.addPass(
-                  createModuleToFunctionPassAdaptor(IndependentSweeps()));
-          });
+          // Unrolling can obscure the single record stride needed for tiling.
+          PB.registerVectorizerStartEPCallback(
+              [](FunctionPassManager &FPM, OptimizationLevel Level) {
+                if (Level == OptimizationLevel::O3)
+                  FPM.addPass(IndependentSweeps());
+              });
         }
       }
 #endif

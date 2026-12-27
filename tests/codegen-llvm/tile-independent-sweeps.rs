@@ -1,14 +1,16 @@
 //@ min-llvm-version: 23
 //@ only-x86_64
-//@ revisions: normal tiled
+//@ revisions: normal tiled unroll
 //@ compile-flags: -O -Ccodegen-units=1 -Zverify-llvm-ir
 //@[tiled] compile-flags: -Cllvm-args=-rust-tile-sweeps
+//@[unroll] compile-flags: -Cllvm-args=-rust-tile-sweeps -Ctarget-cpu=x86-64-v3
 
 #![crate_type = "lib"]
 
 // CHECK-LABEL: @pixels(
 // normal-NOT: tile.done
 // tiled: tile.done
+// unroll: tile.done
 #[no_mangle]
 pub fn pixels(data: &mut [[f32; 5]]) {
     for _ in 0..27 {

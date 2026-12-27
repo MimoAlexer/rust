@@ -4,7 +4,7 @@ use super::pattern::{DoubleEndedSearcher, Pattern, ReverseSearcher, Searcher};
 use super::validations::{next_code_point, next_code_point_reverse};
 use super::{
     BytesIsNotEmpty, CharEscapeDebug, CharEscapeDefault, CharEscapeUnicode, IsAsciiWhitespace,
-    IsNotEmpty, IsWhitespace, LinesMap, UnsafeBytesToStr, from_utf8_unchecked,
+    LinesMap, UnsafeBytesToStr, from_utf8_unchecked,
 };
 use crate::char as char_mod;
 use crate::fmt::{self, Write};
@@ -1276,7 +1276,7 @@ impl FusedIterator for LinesAny<'_> {}
 #[stable(feature = "split_whitespace", since = "1.1.0")]
 #[derive(Clone, Debug)]
 pub struct SplitWhitespace<'a> {
-    pub(super) inner: Filter<Split<'a, IsWhitespace>, IsNotEmpty>,
+    pub(super) remaining: Option<&'a str>,
 }
 
 /// An iterator over the non-ASCII-whitespace substrings of a string,
@@ -1311,12 +1311,21 @@ impl<'a> Iterator for SplitWhitespace<'a> {
 
     #[inline]
     fn next(&mut self) -> Option<&'a str> {
-        self.inner.next()
-    }
-
-    #[inline]
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        self.inner.size_hint()
+        let s = self.remaining.take()?;
+        let mut chars = s.chars();
+        let mut word = s;
+        while chars.next()?.is_whitespace() {
+            word = chars.as_str();
+        }
+        let mut tail = chars.as_str();
+        while let Some(c) = chars.next() {
+            if c.is_whitespace() {
+                self.remaining = Some(chars.as_str());
+                return Some(&word[..word.len() - tail.len()]);
+            }
+            tail = chars.as_str();
+        }
+        Some(word)
     }
 
     #[inline]
@@ -1329,7 +1338,21 @@ impl<'a> Iterator for SplitWhitespace<'a> {
 impl<'a> DoubleEndedIterator for SplitWhitespace<'a> {
     #[inline]
     fn next_back(&mut self) -> Option<&'a str> {
-        self.inner.next_back()
+        let s = self.remaining.take()?;
+        let mut chars = s.chars();
+        let mut word = s;
+        while chars.next_back()?.is_whitespace() {
+            word = chars.as_str();
+        }
+        let mut head = chars.as_str();
+        while let Some(c) = chars.next_back() {
+            if c.is_whitespace() {
+                self.remaining = Some(chars.as_str());
+                return Some(&word[head.len()..]);
+            }
+            head = chars.as_str();
+        }
+        Some(word)
     }
 }
 
@@ -1357,7 +1380,7 @@ impl<'a> SplitWhitespace<'a> {
     #[must_use]
     #[unstable(feature = "str_split_whitespace_remainder", issue = "77998")]
     pub fn remainder(&self) -> Option<&'a str> {
-        self.inner.iter.remainder()
+        self.remaining
     }
 }
 

@@ -83,56 +83,58 @@ struct AddressExpr {
 bool prefetchIndex(GetElementPtrInst &G, Loop &L, const DominatorTree &DT) {
   if (!G.getType()->isPointerTy() ||
       !G.getPointerOperand()->getType()->isPointerTy() ||
-      G.getNumIndices() != 1 || G.getAddressSpace() != 0 || !G.isInBounds())
+      G.getNumIndices() != 1 || G.getAddressSpace() != 0 || !G.isInBounds() ||
+      !G.hasNoUnsignedWrap())
     return false;
-  // Only issue a hint immediately before an ordinary element or field load.
+  auto *Index = dyn_cast<BinaryOperator>(G.getOperand(1));
+  if (!Index || !Index->getType()->isIntegerTy(64) ||
+      Index->getOpcode() != Instruction::And)
+    return false;
+
+  // Require a direct allocation result and a mask that bounds the offset of
+  // every possible prediction, independent of any dynamic loop or index guard.
+  auto *Base = dyn_cast<CallInst>(G.getPointerOperand());
+  auto *Mask = dyn_cast<ConstantInt>(Index->getOperand(1));
+  const auto &DL = G.getModule()->getDataLayout();
+  TypeSize Size = DL.getTypeAllocSize(G.getSourceElementType());
+  if (!Base || !Base->getCalledFunction() ||
+      !Base->hasRetAttr(Attribute::NoAlias) ||
+      (Base->getCalledFunction()->getAttributes().getAllocKind() &
+       AllocFnKind::Alloc) == AllocFnKind::Unknown ||
+      !Mask || Mask->getZExtValue() < 65536 || Size.isScalable() || !Size ||
+      Size > 64 ||
+      Mask->getZExtValue() >=
+          Base->getRetDereferenceableOrNullBytes() / Size.getFixedValue() ||
+      !isGuaranteedNotToBeUndefOrPoison(Base) ||
+      !isKnownNonZero(Base, SimplifyQuery(DL, &DT, nullptr, &G)))
+    return false;
+
+  // The original load witnesses that the allocation is live here. Its
+  // address must be in the same record, with no intervening effects.
   Value *Address = &G;
   auto *Use = G.getNextNode();
+  uint64_t Offset = 0;
   if (auto *Field = dyn_cast_or_null<GetElementPtrInst>(Use)) {
-    if (Field->getPointerOperand() != &G || !Field->hasAllConstantIndices() ||
-        !Field->isInBounds() || !Field->getType()->isPointerTy())
+    if (Field->getPointerOperand() != &G || !Field->isInBounds() ||
+        !Field->hasNoUnsignedWrap() || !Field->getType()->isPointerTy() ||
+        Field->getNumIndices() != 1 ||
+        !Field->getSourceElementType()->isIntegerTy(8))
       return false;
+    auto *C = dyn_cast<ConstantInt>(Field->getOperand(1));
+    if (!C || C->getBitWidth() != 64 ||
+        C->getZExtValue() >= Size.getFixedValue())
+      return false;
+    Offset = C->getZExtValue();
     Address = Field;
     Use = Field->getNextNode();
   }
   auto *Load = dyn_cast_or_null<LoadInst>(Use);
   if (!Load || !Load->isSimple() || Load->getPointerOperand() != Address)
     return false;
-  auto *Index = dyn_cast<BinaryOperator>(G.getOperand(1));
-  auto *Base = G.getPointerOperand();
-  if (!Index || !Index->getType()->isIntegerTy(64) ||
-      !isGuaranteedNotToBeUndefOrPoison(Base) ||
-      !isKnownNonZero(Base, SimplifyQuery(G.getModule()->getDataLayout(), &DT,
-                                          nullptr, &G)))
+  auto Bytes = DL.getTypeStoreSize(Load->getType());
+  if (Bytes.isScalable() || !Bytes ||
+      Bytes.getFixedValue() > Size.getFixedValue() - Offset)
     return false;
-  auto *Bound = dyn_cast<ConstantInt>(Index->getOperand(1));
-  TypeSize Size =
-      G.getModule()->getDataLayout().getTypeAllocSize(G.getSourceElementType());
-  if (!Bound || Size.isScalable() || !Size || Size > 64 ||
-      Bound->getZExtValue() < 65536)
-    return false;
-
-  // Only prefetch inside a known table or within an existing unsigned
-  // index check. Use index zero when the prediction is out of range.
-  Value *Limit = nullptr;
-  if (Index->getOpcode() == Instruction::And) {
-    auto *Allocation = dyn_cast<CallBase>(Base);
-    if (!Allocation || Bound->getZExtValue() >=
-                           Allocation->getRetDereferenceableOrNullBytes() /
-                               Size.getFixedValue())
-      return false;
-  } else {
-    auto *Pred = G.getParent()->getSinglePredecessor();
-    auto *Br = Pred ? dyn_cast<CondBrInst>(Pred->getTerminator()) : nullptr;
-    auto *Cmp = Br ? dyn_cast<ICmpInst>(Br->getCondition()) : nullptr;
-    if (!Cmp || Br->getSuccessor(0) != G.getParent() ||
-        Cmp->getPredicate() != ICmpInst::ICMP_ULT ||
-        Cmp->getOperand(0) != Index)
-      return false;
-    Limit = Cmp->getOperand(1);
-    if (!isGuaranteedNotToBeUndefOrPoison(Limit))
-      return false;
-  }
 
   AddressExpr Expr;
   if (!Expr.collect(Index) || !Expr.State ||
@@ -193,8 +195,6 @@ bool prefetchIndex(GetElementPtrInst &G, Loop &L, const DominatorTree &DT) {
 
   B.SetInsertPoint(&G);
   Value *Next = Expr.evaluate(B, M[Expr.State], Index);
-  if (Limit)
-    Next = B.CreateSelect(B.CreateICmpULT(Next, Limit), Next, B.getInt64(0));
   auto *Addr = B.CreateGEP(G.getSourceElementType(), Base, Next);
   B.CreateIntrinsic(Intrinsic::prefetch, {Addr->getType()},
                     {Addr, B.getInt32(0), B.getInt32(3), B.getInt32(1)});

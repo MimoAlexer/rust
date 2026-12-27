@@ -76,9 +76,15 @@ bool same(Value *A, Value *B, InvokeInst *First, InvokeInst *Current) {
   }
   if (!isa<AllocaInst>(Ptr))
     return false;
-  for (Instruction *I = L->getNextNode(); I != First; I = I->getNextNode())
-    if (I->mayWriteToMemory() && !isa<AssumeInst>(I))
+  for (Instruction *I = L->getNextNode(); I != First; I = I->getNextNode()) {
+    if (auto *Load = dyn_cast<LoadInst>(I); Load && Load->isSimple())
+      continue;
+    if (auto *Assume = dyn_cast<AssumeInst>(I);
+        Assume && !Assume->hasOperandBundles())
+      continue;
+    if (isa<CallBase, FenceInst>(I) || I->mayReadOrWriteMemory())
       return false;
+  }
   return true;
 }
 

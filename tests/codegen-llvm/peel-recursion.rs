@@ -30,7 +30,8 @@ pub fn root(data: &[u32], n: u32) -> u64 {
 
 // CHECK-LABEL: define internal {{.*}}@{{.*}}6append(
 // normal-COUNT-2: call {{.*}}6append(
-// peel-COUNT-16: call {{.*}}6append(
+// peel-COUNT-3: icmp eq i32
+// peel-COUNT-4: call {{.*}}6append(
 // never-COUNT-2: call {{.*}}6append(
 // CHECK-NOT: call {{.*}}6append(
 #[cfg_attr(never, inline(never))]

@@ -15,6 +15,7 @@
 #include "llvm/CodeGen/CommandFlags.h"
 #include "llvm/IR/AssemblyAnnotationWriter.h"
 #include "llvm/IR/AutoUpgrade.h"
+#include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/LegacyPassManager.h"
 #include "llvm/IR/PassManager.h"
@@ -56,6 +57,7 @@
 #if LLVM_VERSION_GE(23, 0)
 #include "llvm/Transforms/Utils/AssignGUID.h"
 #endif
+#include "llvm/Transforms/Utils/BasicBlockUtils.h"
 #include "llvm/Transforms/Utils/CanonicalizeAliases.h"
 #include "llvm/Transforms/Utils/Cloning.h"
 #include "llvm/Transforms/Utils/FunctionImportUtils.h"
@@ -71,6 +73,7 @@
 #include "FoldReadOnlyScans.h"
 #include "FoldRepeatedReductions.h"
 #include "IndependentSweeps.h"
+#include "PrefetchIndices.h"
 #endif
 
 using namespace llvm;
@@ -703,6 +706,40 @@ cl::opt<bool>
     EnablePeelRecursion("rust-peel-recursion", cl::Hidden, cl::init(false),
                         cl::desc("Peel small direct recursive calls at -O3"));
 
+static Argument *zeroTestedArgument(Function &F) {
+  auto *B = dyn_cast<CondBrInst>(F.getEntryBlock().getTerminator());
+  if (!B)
+    return nullptr;
+  auto *Cmp = dyn_cast<ICmpInst>(B->getCondition());
+  if (!Cmp || !Cmp->isEquality())
+    return nullptr;
+  auto *Z = dyn_cast<ConstantInt>(Cmp->getOperand(1));
+  if (!Z || !Z->isZero())
+    return nullptr;
+  return dyn_cast<Argument>(Cmp->getOperand(0));
+}
+
+// Move the original call to the nonzero edge. Exactly one call executes.
+static CallInst *splitZeroCall(CallInst *C, unsigned Arg) {
+  // A new branch must not observe undef or poison.
+  if (C->cannotMerge() || !C->paramHasAttr(Arg, Attribute::NoUndef))
+    return nullptr;
+  auto *Value = C->getArgOperand(Arg);
+  auto *Zero = ConstantInt::get(Value->getType(), 0);
+  auto *Cond = IRBuilder<>(C).CreateICmpEQ(Value, Zero);
+  Instruction *Then, *Else;
+  SplitBlockAndInsertIfThenElse(Cond, C->getIterator(), &Then, &Else);
+  auto *Leaf = cast<CallInst>(C->clone());
+  Leaf->setArgOperand(Arg, Zero);
+  Leaf->insertBefore(Then->getIterator());
+  auto *Phi = PHINode::Create(C->getType(), 2, "base", C->getIterator());
+  C->replaceAllUsesWith(Phi);
+  Phi->addIncoming(Leaf, Then->getParent());
+  Phi->addIncoming(C, Else->getParent());
+  C->moveBefore(Else->getIterator());
+  return Leaf;
+}
+
 bool peelRecursion(Function &F) {
   if (!F.hasLocalLinkage() || F.isDeclaration() || F.doesNotRecurse() ||
       F.isVarArg() || F.hasOptNone() || F.hasOptSize() ||
@@ -747,17 +784,20 @@ bool peelRecursion(Function &F) {
   if (Sites.empty() || Sites.size() * Cost > 256)
     return false;
 
-  // Straight-line sibling calls can share their exit tests after inlining.
-  // Keep the original depth for read-only traversals and conditional calls.
-  bool Paired = false;
-  if (HasStore && Sites.size() == 2) {
+  // Unconditional sibling calls share a base-case test. Expand their
+  // second level only on the zero path and leave original calls otherwise.
+  Argument *Counter = nullptr;
+  if (HasStore && Sites.size() == 2 && F.getReturnType()->isIntegerTy()) {
     auto *First = cast<CallInst>(Sites[0]);
     auto *Second = cast<CallInst>(Sites[1]);
-    Paired = First->getParent() == Second->getParent() &&
-             llvm::equal(First->args(), Second->args());
+    auto *A = zeroTestedArgument(F);
+    if (A && First->getParent() == Second->getParent() &&
+        First->getArgOperand(A->getArgNo()) ==
+            Second->getArgOperand(A->getArgNo()))
+      Counter = A;
   }
-  unsigned Levels = Paired ? 3 : 1;
-  unsigned Budget = Paired ? 2 + 4 + 8 : Sites.size();
+  unsigned Levels = Counter ? 2 : 1;
+  unsigned Budget = Counter ? 2 + 4 : Sites.size();
 
   // Expand whole levels from the original, unexpanded body.
   ValueToValueMapTy Map;
@@ -772,6 +812,12 @@ bool peelRecursion(Function &F) {
         auto *C = dyn_cast_or_null<CallInst>(static_cast<Value *>(Site));
         if (!C || C->getFunction() != &F || C->getCalledFunction() != &F)
           continue;
+        if (Counter && !Levels) {
+          C = splitZeroCall(C, Counter->getArgNo());
+          if (!C)
+            continue;
+          Changed = true;
+        }
         C->setCalledFunction(Body);
         InlineFunctionInfo IFI;
         if (!InlineFunction(*C, IFI).isSuccess()) {
@@ -1187,8 +1233,10 @@ extern "C" LLVMRustResult LLVMRustOptimize(
                                                 OptimizationLevel Level,
                                                 ThinOrFullLTOPhase Phase) {
             if (Level == OptimizationLevel::O3 &&
-                Phase == ThinOrFullLTOPhase::None)
+                Phase == ThinOrFullLTOPhase::None) {
               MPM.addPass(traversals::BatchTraversals());
+              MPM.addPass(createModuleToFunctionPassAdaptor(PrefetchIndices()));
+            }
           });
         }
         if (EnableIndependentSweeps || EnableBatchLoops) {

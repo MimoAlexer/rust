@@ -205,9 +205,9 @@ struct Queue {
           continue;
         if (auto *G = dyn_cast<GetElementPtrInst>(I)) {
           APInt O(64, 0);
-          if (V != Box || !G->accumulateConstantOffset(DL, O) || O.ugt(4096) ||
-              !G->isInBounds() || !G->hasNoUnsignedWrap() ||
-              !G->getType()->isPointerTy())
+          if (V != Box || !G->getType()->isPointerTy() ||
+              !G->accumulateConstantOffset(DL, O) || O.ugt(4096) ||
+              !G->isInBounds() || !G->hasNoUnsignedWrap())
             return false;
           Fields.emplace_back(G, O.getZExtValue());
         } else if (auto *S = dyn_cast<StoreInst>(I)) {

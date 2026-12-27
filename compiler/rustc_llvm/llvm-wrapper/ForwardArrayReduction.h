@@ -95,12 +95,13 @@ ConstantInt *tripLimit(Loop &L) {
     return nullptr;
   for (BasicBlock *BB : L.blocks()) {
     if (BB->hasAddressTaken() || BB->isEHPad() ||
-        !isa<BranchInst, InvokeInst>(BB->getTerminator()))
+        !isa<UncondBrInst, CondBrInst, InvokeInst>(BB->getTerminator()))
       return nullptr;
     for (Instruction &I : *BB)
       if (auto *Call = dyn_cast<CallBase>(&I))
-        if (Call->hasFnAttr(Attribute::ReturnsTwice) || Call->isInlineAsm() ||
-            Call->isConvergent())
+        if (Call->hasFnAttr(Attribute::ReturnsTwice) ||
+            Call->getIntrinsicID() == Intrinsic::eh_sjlj_setjmp ||
+            Call->isInlineAsm() || Call->isConvergent())
           return nullptr;
   }
   auto *Cmp = dyn_cast<ICmpInst>(Br->getCondition());

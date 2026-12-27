@@ -70,9 +70,11 @@
 // so if any are needed, keep them separate down here.
 #if LLVM_VERSION_GE(23, 0)
 #include "BatchTraversals.h"
+#include "ScanTraversals.h"
 #include "FoldReadOnlyScans.h"
 #include "FoldRepeatedReductions.h"
 #include "IndependentSweeps.h"
+#include "PackedByteSums.h"
 #include "PrefetchIndices.h"
 #endif
 
@@ -740,6 +742,74 @@ static CallInst *splitZeroCall(CallInst *C, unsigned Arg) {
   return Leaf;
 }
 
+// Specialize a short subtree when both sibling calls decrement the same
+// counter with otherwise identical arguments. The ordinary entry handles
+// every other value, including any calls left by the bounded inliner.
+static bool specializeSubtree(Function &F, Function *Body, Argument *Counter,
+                              CallInst *Left, CallInst *Right) {
+  if (F.getInstructionCount() > 64 || F.getCallingConv() != CallingConv::Fast ||
+      !Counter->hasAttribute(Attribute::NoUndef) ||
+      Counter->getType()->getIntegerBitWidth() < 8 ||
+      !traversals::plainABI(F.getAttributes(), F.arg_size()) ||
+      !traversals::plain(*Left, F) || !traversals::plain(*Right, F) ||
+      !llvm::equal(Left->args(), Right->args()))
+    return false;
+  unsigned Index = Counter->getArgNo();
+  auto *Step = dyn_cast<BinaryOperator>(Left->getArgOperand(Index));
+  if (!Step || Step->getOperand(0) != Counter)
+    return false;
+  auto *K = dyn_cast<ConstantInt>(Step->getOperand(1));
+  if (!K || !((Step->getOpcode() == Instruction::Add && K->isMinusOne()) ||
+              (Step->getOpcode() == Instruction::Sub && K->isOne())))
+    return false;
+
+  // Up to 15 clones of a 64-instruction body.
+  constexpr unsigned Depth = 3;
+  auto *Entry = &F.getEntryBlock();
+  auto *Dispatch = BasicBlock::Create(F.getContext(), "dispatch", &F, Entry);
+  auto *Fast = BasicBlock::Create(F.getContext(), "subtree", &F, Entry);
+  IRBuilder<> B(Dispatch);
+  auto *Limit = ConstantInt::get(Counter->getType(), Depth);
+  B.CreateCondBr(B.CreateICmpEQ(Counter, Limit), Fast, Entry);
+  B.SetInsertPoint(Fast);
+  SmallVector<Value *> Args;
+  for (auto &Arg : F.args())
+    Args.push_back(&Arg);
+  Args[Index] = Limit;
+  auto *Root = B.CreateCall(Body, Args);
+  Root->setCallingConv(F.getCallingConv());
+  Root->setAttributes(F.getAttributes().removeFnAttributes(F.getContext()));
+  B.CreateRet(Root);
+
+  InlineFunctionInfo IFI;
+  if (!InlineFunction(*Root, IFI).isSuccess()) {
+    Dispatch->eraseFromParent();
+    Fast->eraseFromParent();
+    return false;
+  }
+  SmallVector<WeakTrackingVH, 8> Pending;
+  auto enqueue = [&] {
+    for (auto *Child : IFI.InlinedCallSites)
+      if (Child->getCalledFunction() == &F)
+        Pending.emplace_back(Child);
+  };
+  enqueue();
+  for (unsigned I = 1; I < (1u << (Depth + 1)) - 1 && !Pending.empty(); ++I) {
+    auto Site = Pending.pop_back_val();
+    auto *C = dyn_cast_or_null<CallInst>(static_cast<Value *>(Site));
+    if (!C || C->getFunction() != &F || !traversals::plain(*C, F) ||
+        C->isMustTailCall() || !isa<ConstantInt>(C->getArgOperand(Index)))
+      continue;
+    C->setCalledFunction(Body);
+    IFI.reset();
+    if (InlineFunction(*C, IFI).isSuccess())
+      enqueue();
+    else
+      C->setCalledFunction(&F);
+  }
+  return true;
+}
+
 bool peelRecursion(Function &F) {
   if (!F.hasLocalLinkage() || F.isDeclaration() || F.doesNotRecurse() ||
       F.isVarArg() || F.hasOptNone() || F.hasOptSize() ||
@@ -804,6 +874,11 @@ bool peelRecursion(Function &F) {
   Function *Body = CloneFunction(&F, Map);
   bool Changed = false;
   if (isInlineViable(*Body).isSuccess()) {
+    if (Counter && specializeSubtree(F, Body, Counter, cast<CallInst>(Sites[0]),
+                                      cast<CallInst>(Sites[1]))) {
+      Body->eraseFromParent();
+      return true;
+    }
     while (Levels && !Sites.empty() && Sites.size() <= Budget) {
       --Levels;
       Budget -= Sites.size();
@@ -1212,6 +1287,15 @@ extern "C" LLVMRustResult LLVMRustOptimize(
       if (OptLevel == OptimizationLevel::O3 &&
           OptStage == LLVMRustOptStage::PreLinkNoLTO && !PGOOpt &&
           !InstrumentCoverage) {
+        if (EnableBatchLoops) {
+          PB.registerOptimizerEarlyEPCallback(
+              [](ModulePassManager &MPM, OptimizationLevel Level,
+                 ThinOrFullLTOPhase Phase) {
+                if (Level == OptimizationLevel::O3 &&
+                    Phase == ThinOrFullLTOPhase::None)
+                  MPM.addPass(traversals::ScanTraversals());
+              });
+        }
         if (EnablePeelRecursion || EnableBatchLoops) {
           PB.registerOptimizerEarlyEPCallback([](ModulePassManager &MPM,
                                                  OptimizationLevel Level,
@@ -1227,6 +1311,7 @@ extern "C" LLVMRustResult LLVMRustOptimize(
                 if (Level == OptimizationLevel::O3) {
                   LPM.addPass(FoldReadOnlyScans());
                   LPM.addPass(fold_reductions::FoldRepeatedReductions());
+                  LPM.addPass(traversals::PreserveScan());
                 }
               });
           PB.registerOptimizerLastEPCallback([](ModulePassManager &MPM,
@@ -1236,6 +1321,8 @@ extern "C" LLVMRustResult LLVMRustOptimize(
                 Phase == ThinOrFullLTOPhase::None) {
               MPM.addPass(traversals::BatchTraversals());
               MPM.addPass(createModuleToFunctionPassAdaptor(PrefetchIndices()));
+              MPM.addPass(createModuleToFunctionPassAdaptor(
+                  byte_sums::PackedByteSums()));
             }
           });
         }

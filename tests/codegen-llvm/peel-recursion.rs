@@ -30,8 +30,9 @@ pub fn root(data: &[u32], n: u32) -> u64 {
 
 // CHECK-LABEL: define internal {{.*}}@{{.*}}6append(
 // normal-COUNT-2: call {{.*}}6append(
-// peel-COUNT-3: icmp eq i32
-// peel-COUNT-4: call {{.*}}6append(
+// peel: switch i32
+// peel: i32 3, label
+// peel-COUNT-2: call {{.*}}6append(
 // never-COUNT-2: call {{.*}}6append(
 // CHECK-NOT: call {{.*}}6append(
 #[cfg_attr(never, inline(never))]
@@ -50,4 +51,29 @@ fn append(state: &mut u32, depth: u32) -> u32 {
 #[no_mangle]
 pub fn write_root(state: &mut u32, depth: u32) -> u32 {
     append(state, depth)
+}
+
+// A different argument on each edge keeps the generic guarded expansion.
+// CHECK-LABEL: define internal {{.*}}@{{.*}}6branch(
+// normal-COUNT-2: call {{.*}}6branch(
+// peel-COUNT-3: icmp eq i32
+// peel-COUNT-4: call {{.*}}6branch(
+// never-COUNT-2: call {{.*}}6branch(
+// CHECK-NOT: call {{.*}}6branch(
+#[cfg_attr(never, inline(never))]
+fn branch(state: &mut u32, depth: u32, seed: u32) -> u32 {
+    if depth == 0 {
+        *state += seed;
+        return *state;
+    }
+    let left = branch(state, depth - 1, seed + 1);
+    let right = branch(state, depth - 1, seed + 2);
+    *state = left ^ right;
+    left + right
+}
+
+// CHECK-LABEL: @branch_root(
+#[no_mangle]
+pub fn branch_root(state: &mut u32, depth: u32, seed: u32) -> u32 {
+    branch(state, depth, seed)
 }

@@ -262,9 +262,7 @@ Function *specialize(Function &F, Argument *Param, ArrayRef<Constant *> Values,
   return G;
 }
 
-// Require an uninterrupted chain of invokes with one common unwind edge.
-// If the scalar traversal panics, the combined traversal takes that same edge.
-bool batch(InvokeInst *First) {
+bool eligible(InvokeInst *First) {
   Function *F = First->getCalledFunction();
   Function *Caller = First->getFunction();
   if (!F || !F->hasLocalLinkage() || F->isDeclaration() || F->isVarArg() ||
@@ -316,6 +314,17 @@ bool batch(InvokeInst *First) {
     if (!(A.getType()->isPointerTy() || A.getType()->isIntegerTy()) ||
         A.hasByValAttr() || A.hasInAllocaAttr() || A.hasStructRetAttr())
       return false;
+  return true;
+}
+
+// Require an uninterrupted chain of invokes with one common unwind edge.
+// If the scalar traversal panics, the combined traversal takes that same edge.
+bool batch(InvokeInst *First) {
+  if (!eligible(First))
+    return false;
+  auto *F = First->getCalledFunction();
+  unsigned Last = F->arg_size() - 1;
+  Argument *Param = F->getArg(Last);
   SmallVector<InvokeInst *> Calls;
   SmallVector<Constant *> Values;
   for (auto *C = First; C && Calls.size() < 8;) {

@@ -172,16 +172,9 @@ impl<'tcx> MutVisitor<'tcx> for RangeSet<'tcx, '_, '_> {
                     // Reduce the potential compile-time overhead.
                     && targets.all_targets().len() < 16 =>
             {
-                let mut distinct_targets: FxHashMap<BasicBlock, u64> = FxHashMap::default();
-                for (_, target) in targets.iter() {
-                    let targets = distinct_targets.entry(target).or_default();
-                    *targets += 1;
-                }
                 for (val, target) in targets.iter() {
-                    if distinct_targets[&target] != 1 {
-                        // FIXME: For multiple targets, the range can be the union of their values.
-                        continue;
-                    }
+                    // Predecessors count edges, including repeated targets of this switch.
+                    // FIXME: For multiple edges, the range can be the union of their values.
                     let successor = target.start_location();
                     if self.has_unique_predecessor(successor.block) {
                         assert_ne!(location.block, successor.block);

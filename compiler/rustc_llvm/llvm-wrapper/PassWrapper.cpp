@@ -5,6 +5,7 @@
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/Analysis/InlineCost.h"
 #include "llvm/Analysis/Lint.h"
 #include "llvm/Analysis/RuntimeLibcallInfo.h"
 #include "llvm/Analysis/TargetLibraryInfo.h"
@@ -13,8 +14,10 @@
 #include "llvm/CodeGen/CommandFlags.h"
 #include "llvm/IR/AssemblyAnnotationWriter.h"
 #include "llvm/IR/AutoUpgrade.h"
+#include "llvm/IR/Instructions.h"
 #include "llvm/IR/LegacyPassManager.h"
 #include "llvm/IR/PassManager.h"
+#include "llvm/IR/ValueHandle.h"
 #include "llvm/IR/Verifier.h"
 #include "llvm/IRPrinter/IRPrintingPasses.h"
 #include "llvm/LTO/LTO.h"
@@ -53,6 +56,7 @@
 #include "llvm/Transforms/Utils/AssignGUID.h"
 #endif
 #include "llvm/Transforms/Utils/CanonicalizeAliases.h"
+#include "llvm/Transforms/Utils/Cloning.h"
 #include "llvm/Transforms/Utils/FunctionImportUtils.h"
 #include "llvm/Transforms/Utils/NameAnonGlobals.h"
 #include <set>
@@ -678,6 +682,87 @@ void LLVMSelfProfileInitializeCallbacks(
   });
 }
 
+#if LLVM_VERSION_GE(23, 0)
+namespace {
+cl::opt<bool> EnablePeelRecursion(
+    "rust-peel-recursion", cl::Hidden, cl::init(false),
+    cl::desc("Inline one level of small direct recursive calls at -O3"));
+
+bool peelRecursion(Function &F) {
+  if (!F.hasLocalLinkage() || F.isDeclaration() || F.doesNotRecurse() ||
+      F.isVarArg() || F.hasOptNone() || F.hasOptSize() ||
+      F.hasFnAttribute(Attribute::NoInline) ||
+      F.hasFnAttribute(Attribute::Naked) ||
+      F.hasFnAttribute(Attribute::ReturnsTwice) || F.isPresplitCoroutine() ||
+      F.hasGC() || F.hasProfileData() || F.getSubprogram() ||
+      F.hasAddressTaken() || F.hasPrefixData() || F.hasPrologueData() ||
+      F.getMetadata(LLVMContext::MD_type) ||
+      F.getMetadata(LLVMContext::MD_kcfi_type))
+    return false;
+
+  // Bound both the original body and the total work duplicated across sites.
+  unsigned Cost = F.getInstructionCount();
+  if (Cost > 96)
+    return false;
+  for (Attribute A : F.getAttributes().getFnAttrs()) {
+    if (A.isEnumAttribute() && Attribute::getNameFromAttrKind(A.getKindAsEnum())
+                                   .starts_with("sanitize_"))
+      return false;
+  }
+
+  SmallVector<WeakTrackingVH, 4> Sites;
+  for (BasicBlock &BB : F) {
+    if (BB.hasAddressTaken() || BB.isEHPad())
+      return false;
+    for (Instruction &I : BB) {
+      if (isa<AllocaInst>(I) || isa<IndirectBrInst>(I))
+        return false;
+      if (!isa<CallBase>(I))
+        continue;
+      auto *C = dyn_cast<CallInst>(&I);
+      if (!C || C->isInlineAsm() || C->canReturnTwice() || C->isConvergent() ||
+          C->isMustTailCall() || C->cannotDuplicate() || C->hasOperandBundles())
+        return false;
+      if (C->getCalledFunction() == &F && !C->isNoInline())
+        Sites.emplace_back(C);
+    }
+  }
+  if (Sites.empty() || Sites.size() * Cost > 256)
+    return false;
+
+  // Every site sees the same unexpanded body. Its recursive calls still
+  // target F, so no additional recursion level is visited during this pass.
+  ValueToValueMapTy Map;
+  Function *Body = CloneFunction(&F, Map);
+  bool Changed = false;
+  if (isInlineViable(*Body).isSuccess()) {
+    for (auto &Site : Sites) {
+      auto *C = dyn_cast_or_null<CallInst>(static_cast<Value *>(Site));
+      if (!C || C->getFunction() != &F || C->getCalledFunction() != &F)
+        continue;
+      C->setCalledFunction(Body);
+      InlineFunctionInfo IFI;
+      if (InlineFunction(*C, IFI).isSuccess())
+        Changed = true;
+      else
+        C->setCalledFunction(&F);
+    }
+  }
+  Body->eraseFromParent();
+  return Changed;
+}
+
+struct PeelRecursion : PassInfoMixin<PeelRecursion> {
+  PreservedAnalyses run(Module &M, ModuleAnalysisManager &) {
+    bool Changed = false;
+    for (Function &F : M)
+      Changed |= peelRecursion(F);
+    return Changed ? PreservedAnalyses::none() : PreservedAnalyses::all();
+  }
+};
+} // namespace
+#endif
+
 enum class LLVMRustOptStage {
   PreLinkNoLTO,
   PreLinkThinLTO,
@@ -1033,6 +1118,19 @@ extern "C" LLVMRustResult LLVMRustOptimize(
     if (!NoPrepopulatePasses) {
       PB.registerPipelineStartEPCallback(PipelineStartEPCallback);
       PB.registerOptimizerLastEPCallback(OptimizerLastEPCallback);
+#if LLVM_VERSION_GE(23, 0)
+      if (EnablePeelRecursion && OptLevel == OptimizationLevel::O3 &&
+          OptStage == LLVMRustOptStage::PreLinkNoLTO && !PGOOpt &&
+          !InstrumentCoverage) {
+        PB.registerOptimizerEarlyEPCallback([](ModulePassManager &MPM,
+                                               OptimizationLevel Level,
+                                               ThinOrFullLTOPhase Phase) {
+          if (Level == OptimizationLevel::O3 &&
+              Phase == ThinOrFullLTOPhase::None)
+            MPM.addPass(PeelRecursion());
+        });
+      }
+#endif
 
       // The pre-link pipelines don't support O0 and require using
       // buildO0DefaultPipeline() instead. At the same time, the LTO pipelines

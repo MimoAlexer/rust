@@ -406,10 +406,15 @@ impl<'a, 'tcx> LivenessComputation<'a, 'tcx> {
 
         let local_ty = self.body.local_decls[local].ty;
 
+        // Each drop location seeds a drop-live point. Checking the list avoids
+        // scanning the whole bitset for locals with no drops.
+        let has_drops = !self.drop_locations.is_empty();
+        debug_assert_eq!(has_drops, !self.drop_live_at.is_empty());
+
         // When using `-Zpolonius=next`, we also record the variance of regions in this live type.
         // For dropck in particular, note that we walk the type and not its live components seen in
         // the dropck results. See issue #160670.
-        let is_live_anywhere = !self.use_live_at.is_empty() || !self.drop_live_at.is_empty();
+        let is_live_anywhere = !self.use_live_at.is_empty() || has_drops;
         if is_live_anywhere && let Some(live_region_variances) = live_region_variances {
             record_live_region_variance(
                 self.infcx.tcx,
@@ -427,7 +432,7 @@ impl<'a, 'tcx> LivenessComputation<'a, 'tcx> {
                 &self.use_live_at,
             );
         }
-        if !self.drop_live_at.is_empty() {
+        if has_drops {
             let drop_data = get_drop_args();
 
             // `compute_drop_live_points_for` computes `drop_live_at` as a `DenseBitSet`, but
@@ -458,8 +463,10 @@ impl<'a, 'tcx> LivenessComputation<'a, 'tcx> {
     fn reset_local_state(&mut self) {
         self.defs.clear();
         self.use_live_at.clear();
-        self.drop_live_at.clear();
-        self.drop_locations.clear();
+        if !self.drop_locations.is_empty() {
+            self.drop_live_at.clear();
+            self.drop_locations.clear();
+        }
         assert!(self.stack.is_empty());
     }
 

@@ -1900,6 +1900,15 @@ pub mod memchr {
     }
 
     #[test]
+    fn last_match_across_blocks() {
+        let mut data = [0; 49];
+        for i in [0, 1, 15, 16, 17, 31, 32, 33, 48] {
+            data[i] = 0xff;
+            assert_eq!(memrchr(0xff, &data), Some(i));
+        }
+    }
+
+    #[test]
     fn each_alignment_reversed() {
         let mut data = [1u8; 64];
         let needle = 2;

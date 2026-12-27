@@ -112,15 +112,31 @@ const fn memchr_aligned(x: u8, text: &[u8]) -> Option<usize> {
 #[inline]
 #[must_use]
 pub fn memrchr(x: u8, text: &[u8]) -> Option<usize> {
-    let result = memrchr_aligned(x, text);
+    let result = memrchr_impl(x, text);
     if let Some(index) = result {
-        // SAFETY: `memrchr_aligned` only returns the index of a matching byte in `text`.
+        // SAFETY: `memrchr_impl` only returns the index of a matching byte in `text`.
         unsafe { crate::hint::assert_unchecked(index < text.len()) };
     }
     result
 }
 
-fn memrchr_aligned(x: u8, text: &[u8]) -> Option<usize> {
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+fn memrchr_impl(x: u8, text: &[u8]) -> Option<usize> {
+    use crate::simd::cmp::SimdPartialEq;
+    use crate::simd::u8x16;
+
+    let needle = u8x16::splat(x);
+    let (prefix, blocks) = text.as_rchunks::<16>();
+    for (i, block) in blocks.iter().enumerate().rev() {
+        if let Some(pos) = u8x16::from_array(*block).simd_eq(needle).last_set() {
+            return Some(prefix.len() + i * 16 + pos);
+        }
+    }
+    prefix.iter().rposition(|&b| b == x)
+}
+
+#[cfg(not(all(target_arch = "x86_64", target_feature = "sse2")))]
+fn memrchr_impl(x: u8, text: &[u8]) -> Option<usize> {
     // Scan for a single byte value by reading two `usize` words at a time.
     //
     // Split `text` in three parts:

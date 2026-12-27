@@ -4,6 +4,7 @@
 #pragma once
 
 #include "llvm/ADT/PostOrderIterator.h"
+#include "llvm/ADT/StringExtras.h"
 #include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/InstIterator.h"
@@ -301,7 +302,10 @@ bool batch(InvokeInst *First) {
       return false;
   if (F->hasFnAttribute("target-features")) {
     auto Features = F->getFnAttribute("target-features").getValueAsString();
-    if (Features.contains("-sse") || Features.contains("+soft-float"))
+    if (llvm::any_of(llvm::split(Features, ','), [](StringRef Feature) {
+          return Feature == "-sse" || Feature == "-sse2" ||
+                 Feature == "+soft-float";
+        }))
       return false;
   }
   unsigned Last = F->arg_size() - 1;

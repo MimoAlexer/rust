@@ -4,7 +4,7 @@
 //@ min-llvm-version: 23
 //@ revisions: normal batch
 //@ compile-flags: -O -Ccodegen-units=1 -Csymbol-mangling-version=v0 -Zverify-llvm-ir
-//@[batch] compile-flags: -Cllvm-args=-rust-batch-loops
+//@[batch] compile-flags: -Cllvm-args=-rust-batch-loops -Ctarget-feature=-sse4a
 
 #![crate_type = "lib"]
 

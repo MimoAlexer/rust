@@ -6,6 +6,7 @@
 
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallPtrSet.h"
+#include "llvm/ADT/StringExtras.h"
 #include "llvm/Analysis/LoopInfo.h"
 #include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/IRBuilder.h"
@@ -97,7 +98,10 @@ bool vectorSweep(Loop &Outer, Loop &Inner, PHINode *P, ICmpInst *IC,
           : StringRef{};
   if (Parent->hasFnAttribute("use-soft-float") ||
       Parent->hasFnAttribute(Attribute::NoImplicitFloat) ||
-      Features.contains("-sse") || Features.contains("+soft-float"))
+      llvm::any_of(llvm::split(Features, ','), [](StringRef Feature) {
+        return Feature == "-sse" || Feature == "-sse2" ||
+               Feature == "+soft-float";
+      }))
     return false;
   if (Trip->getLimitedValue() < 8 || Stride > 128 ||
       H->getModule()->getTargetTriple().getArch() != Triple::x86_64)

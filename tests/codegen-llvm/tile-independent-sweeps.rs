@@ -2,7 +2,7 @@
 //@ only-x86_64
 //@ revisions: normal tiled unroll batch
 //@ compile-flags: -O -Ccodegen-units=1 -Zverify-llvm-ir
-//@[batch] compile-flags: -Cllvm-args=-rust-batch-loops
+//@[batch] compile-flags: -Cllvm-args=-rust-batch-loops -Ctarget-feature=-sse4a
 //@[tiled] compile-flags: -Cllvm-args=-rust-tile-sweeps
 //@[unroll] compile-flags: -Cllvm-args=-rust-tile-sweeps -Ctarget-cpu=x86-64-v3
 

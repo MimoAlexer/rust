@@ -110,6 +110,7 @@ static DECIMAL_PAIRS: &[u8; 200] = b"\
 ///
 /// `buf` content starting from `offset` index MUST BE initialized and MUST BE ascii
 /// characters.
+#[inline]
 unsafe fn slice_buffer_to_str(buf: &[MaybeUninit<u8>], offset: usize) -> &str {
     // SAFETY: `offset` is always included between 0 and `buf`'s length.
     let written = unsafe { buf.get_unchecked(offset..) };

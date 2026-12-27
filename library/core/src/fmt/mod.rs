@@ -1898,6 +1898,7 @@ impl<'a> Formatter<'a> {
     /// assert_eq!(format!("{:0>#8}", Foo::new(-1)), "00-Foo 1");
     /// ```
     #[stable(feature = "rust1", since = "1.0.0")]
+    #[cfg_attr(not(feature = "optimize_for_size"), inline)]
     pub fn pad_integral(&mut self, is_nonnegative: bool, prefix: &str, buf: &str) -> Result {
         if is_nonnegative && self.options.width == 0 && !self.sign_plus() && !self.alternate() {
             return self.buf.write_str(buf);

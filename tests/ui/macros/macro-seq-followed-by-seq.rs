@@ -11,7 +11,17 @@ macro_rules! foo {
     ( $(banana $a:ident)* $(orange $b:tt)* ) => { };
 }
 
+// Matching each identifier probes the second sequence for ambiguity.
+macro_rules! split {
+    ($($left:ident)* $(; $right:ident)*) => {
+        ([$(stringify!($left)),*], [$(stringify!($right)),*])
+    };
+}
+
 fn main() {
+    let _: ([&str; 2], [&str; 0]) = split!(a b);
+    let _: ([&str; 2], [&str; 1]) = split!(a b; c);
+
     foo!( banana id1 banana id2
           orange hi  orange (hello world) );
 }

@@ -526,9 +526,12 @@ impl TtParser {
                 next_metavar,
                 seq_depth,
             } => {
-                // Install an empty vec for each metavar within the sequence.
-                for metavar_idx in next_metavar..next_metavar + num_metavar_decls {
-                    mp.push_match(metavar_idx, seq_depth, MatchedSeq(vec![]));
+                // Ambiguity checks discard captures. Initializing a sequence here could
+                // clone all previous matches on every repetition of the preceding sequence.
+                if !checking_for_ambiguity {
+                    for metavar_idx in next_metavar..next_metavar + num_metavar_decls {
+                        mp.push_match(metavar_idx, seq_depth, MatchedSeq(vec![]));
+                    }
                 }
 
                 if matches!(op, KleeneOp::ZeroOrMore | KleeneOp::ZeroOrOne) {

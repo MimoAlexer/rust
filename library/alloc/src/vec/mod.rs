@@ -963,6 +963,7 @@ const impl<T, A: [const] Allocator + [const] Destruct> Vec<T, A> {
     #[inline]
     #[stable(feature = "rust1", since = "1.0.0")]
     #[rustc_confusables("push_back", "put", "append")]
+    #[rustc_diagnostic_item = "vec_push"]
     pub fn push(&mut self, value: T) {
         let _ = self.push_mut(value);
     }
@@ -3082,6 +3083,7 @@ impl<T, A: Allocator> Vec<T, A> {
     #[stable(feature = "rust1", since = "1.0.0")]
     #[rustc_const_stable(feature = "const_vec_string_slice", since = "1.87.0")]
     #[rustc_confusables("length", "size")]
+    #[rustc_diagnostic_item = "vec_len"]
     pub const fn len(&self) -> usize {
         let len = self.len;
 
@@ -3926,6 +3928,20 @@ fn find_first_duplicate<T: PartialEq>(v: &[T], chunk_size: usize) -> Option<usiz
 #[deprecated(since = "1.101.0", note = "use the `vec!` macro instead")]
 pub fn from_elem<T: Clone>(elem: T, n: usize) -> Vec<T> {
     vec![elem; n]
+}
+
+// The compact reduction pass keeps the original growth and unwind path.
+// Only the values that still need to be visited occupy the initialized prefix.
+#[doc(hidden)]
+#[cfg(not(no_global_oom_handling))]
+#[unstable(feature = "liballoc_internals", issue = "none")]
+#[rustc_diagnostic_item = "vec_push_reduced"]
+#[inline(always)]
+pub fn push_reduced<T, A: Allocator>(vec: &mut Vec<T, A>, value: T, skipped: usize, keep: bool) {
+    vec.reserve(skipped + 1);
+    if keep {
+        vec.push(value);
+    }
 }
 
 // This function is required because it ensures the `vec_from_elem` diagnostic

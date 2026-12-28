@@ -139,6 +139,7 @@ declare_passes! {
     // This pass is public to allow external drivers to perform MIR cleanup
     pub mod cleanup_post_borrowck : CleanupPostBorrowck;
 
+    mod compact_vec_reductions : CompactVecReductions;
     mod copy_prop : CopyProp;
     mod coroutine : StateTransform;
     mod coverage : InstrumentCoverage;
@@ -756,6 +757,7 @@ pub(crate) fn run_optimization_passes<'tcx>(tcx: TyCtxt<'tcx>, body: &mut Body<'
             &instsimplify::InstSimplify::BeforeInline,
             // Perform inlining of `#[rustc_force_inline]`-annotated callees.
             &inline::ForceInline,
+            &compact_vec_reductions::CompactVecReductions,
             // Perform inlining, which may add a lot of code.
             &inline::Inline,
             // Inlining may have introduced a lot of redundant code and a large move pattern.

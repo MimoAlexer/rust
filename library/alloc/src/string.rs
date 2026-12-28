@@ -1506,6 +1506,7 @@ impl String {
     #[must_use]
     #[stable(feature = "rust1", since = "1.0.0")]
     #[rustc_const_stable(feature = "const_vec_string_slice", since = "1.87.0")]
+    #[rustc_diagnostic_item = "string_as_bytes"]
     pub const fn as_bytes(&self) -> &[u8] {
         self.vec.as_slice()
     }
@@ -1931,6 +1932,7 @@ impl String {
     #[rustc_const_stable(feature = "const_vec_string_slice", since = "1.87.0")]
     #[rustc_confusables("length", "size")]
     #[lint::no_implicit_autorefs]
+    #[rustc_diagnostic_item = "string_len"]
     pub const fn len(&self) -> usize {
         self.vec.len()
     }

@@ -78,6 +78,7 @@
 #include "ForwardArrayReduction.h"
 #include "IndependentSweeps.h"
 #include "PackedByteSums.h"
+#include "ParallelRows.h"
 #include "PrefetchIndices.h"
 #include "ScanTraversals.h"
 #include "WorklistPrefetch.h"
@@ -704,6 +705,10 @@ namespace {
 cl::opt<bool> EnableBatchLoops(
     "rust-batch-loops", cl::Hidden, cl::init(false),
     cl::desc("Batch independent traversals and fold repeated reductions at -O3"));
+
+cl::opt<bool> EnableParallelRows(
+    "rust-parallel-rows", cl::Hidden, cl::init(false),
+    cl::desc("Partition independent row loops in executable entry points"));
 
 cl::opt<bool> EnableIndependentSweeps(
     "rust-tile-sweeps", cl::Hidden, cl::init(false),
@@ -1337,6 +1342,8 @@ extern "C" LLVMRustResult LLVMRustOptimize(
                   byte_sums::PackedByteSums()));
               MPM.addPass(createModuleToFunctionPassAdaptor(
                   compact_fields::CompactPrivateFields()));
+              if (EnableParallelRows)
+                MPM.addPass(row_loops::ParallelRows());
             }
           });
         }

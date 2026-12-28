@@ -1621,6 +1621,7 @@ symbols! {
         panic_unwind,
         panicking,
         panics_when_zero,
+        parallel_rows,
         param_attrs,
         parent_label,
         partial_cmp,

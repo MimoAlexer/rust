@@ -209,3 +209,69 @@ fn lang_start<T: crate::process::Termination + 'static>(
         sigpipe,
     )
 }
+
+/// Dispatch a counted loop across scoped workers.
+///
+/// # Safety
+///
+/// The compiler must supply a nonempty range and an immutable context that
+/// lives through this call. The callback must terminate without unwinding,
+/// must be valid on any thread for every nonempty subrange, and may only
+/// write memory disjoint from all other subranges' reads and writes.
+#[cfg(all(target_os = "linux", target_env = "gnu", target_arch = "x86_64", not(test)))]
+#[rustc_diagnostic_item = "parallel_rows"]
+#[unstable(feature = "rt", issue = "none")]
+pub unsafe extern "C" fn parallel_rows(
+    context: *const (),
+    begin: usize,
+    end: usize,
+    run: unsafe extern "C" fn(*const (), usize, usize),
+) {
+    struct Job {
+        context: *const (),
+        run: unsafe extern "C" fn(*const (), usize, usize),
+    }
+    // SAFETY: The job only shares its immutable descriptor. The scope joins
+    // all access to its argument before returning to the calling function.
+    unsafe impl Sync for Job {}
+    impl Job {
+        fn chunk(&self, lo: usize, hi: usize) {
+            // SAFETY: The disjoint half-open ranges below partition the range
+            // from the caller, including when a worker could not be created.
+            unsafe { (self.run)(self.context, lo, hi) }
+        }
+    }
+
+    if begin >= end {
+        return;
+    }
+    let job = Job { context, run };
+    const MAX_THREADS: usize = 8;
+    let threads = thread::available_parallelism().map_or(1, |n| n.get().min(MAX_THREADS));
+    if threads < 2 {
+        job.chunk(begin, end);
+        return;
+    }
+    let count = (end - begin).div_ceil(threads);
+    thread::scope(|s| {
+        let job = &job;
+        let mut lo = begin;
+        let mut handles = [const { None }; MAX_THREADS - 1];
+        for handle in &mut handles {
+            if end - lo <= count {
+                break;
+            }
+            let hi = lo + count;
+            match thread::Builder::new().no_hooks().spawn_scoped(s, move || job.chunk(lo, hi)) {
+                Ok(worker) => *handle = Some(worker),
+                Err(_) => job.chunk(lo, hi),
+            }
+            lo = hi;
+        }
+        job.chunk(lo, end);
+        // Joining explicitly also avoids using the caller's park token.
+        for handle in handles.into_iter().flatten() {
+            handle.join().expect("parallel loop worker failed");
+        }
+    });
+}

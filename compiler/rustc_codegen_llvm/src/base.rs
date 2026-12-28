@@ -13,6 +13,7 @@
 
 use std::time::Instant;
 
+use rustc_ast::expand::allocator::AllocatorKind;
 use rustc_attr_ir::Linkage;
 use rustc_codegen_ssa::ModuleCodegen;
 use rustc_codegen_ssa::base::maybe_create_entry_wrapper;
@@ -23,9 +24,9 @@ use rustc_hir::def::DefKind;
 use rustc_middle::dep_graph;
 use rustc_middle::middle::codegen_fn_attrs::{CodegenFnAttrs, SanitizerFnAttrs};
 use rustc_middle::mono::Visibility;
-use rustc_middle::ty::TyCtxt;
+use rustc_middle::ty::{Instance, TyCtxt};
 use rustc_session::config::{DebugInfo, Offload};
-use rustc_span::Symbol;
+use rustc_span::{Symbol, sym};
 use rustc_target::spec::SanitizerSet;
 
 use crate::builder::Builder;
@@ -161,6 +162,23 @@ pub(crate) fn compile_codegen_unit(
                     }
                 }
                 attributes::apply_to_llfn(entry, llvm::AttributePlace::Function, &attrs);
+
+                // Pass the actual std symbol to LLVM only for the program entry.
+                // Library code and custom allocators must not depend on threading.
+                if tcx.sess.opts.cg.llvm_args.iter().any(|arg| arg == "-rust-parallel-rows")
+                    && tcx.sess.codegen_units().as_usize() == 1
+                    && tcx.sess.sanitizers().is_empty()
+                    && tcx.allocator_kind(()) == Some(AllocatorKind::Default)
+                    && let Some((main, _)) = tcx.entry_fn(())
+                    && main.is_local()
+                    && let Some(runtime) = tcx.get_diagnostic_item(sym::parallel_rows)
+                    && tcx.crate_name(runtime.krate) == sym::std
+                {
+                    let name = tcx.symbol_name(Instance::mono(tcx, runtime)).name;
+                    let llmain = crate::callee::get_fn(&cx, Instance::mono(tcx, main));
+                    let attr = llvm::CreateAttrStringValue(cx.llcx, "rust-row-runtime", name);
+                    attributes::apply_to_llfn(llmain, llvm::AttributePlace::Function, &[attr]);
+                }
             }
 
             // Define Objective-C module info and module flags. Note, the module info will

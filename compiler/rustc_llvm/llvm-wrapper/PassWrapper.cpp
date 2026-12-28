@@ -1112,8 +1112,11 @@ extern "C" LLVMRustResult LLVMRustOptimize(
                                  ThinOrFullLTOPhase)>>
       OptimizerLastEPCallbacks;
 
+  // Fat LTO already lowers type tests in the final, combined module, even
+  // at O0. Lowering them in each input first builds separate CFI jump tables
+  // that cannot recognize type-compatible targets in other crates.
   if (!IsLinkerPluginLTO && SanitizerOptions && SanitizerOptions->SanitizeCFI &&
-      !NoPrepopulatePasses) {
+      OptStage != LLVMRustOptStage::PreLinkFatLTO && !NoPrepopulatePasses) {
     PipelineStartEPCallbacks.push_back(
         [](ModulePassManager &MPM, OptimizationLevel Level) {
           MPM.addPass(LowerTypeTestsPass(

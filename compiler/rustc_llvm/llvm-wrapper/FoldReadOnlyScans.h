@@ -83,15 +83,31 @@ bool foldScan(Loop &L, ScalarEvolution &SE) {
                            PatternMatch::m_Zero()))
     return false;
   auto *Part = dyn_cast<PHINode>(*Sum->user_begin());
-  auto *Last = dyn_cast<PHINode>(Sum->getIncomingValueForBlock(Latch));
+  auto *Last = dyn_cast<Instruction>(Sum->getIncomingValueForBlock(Latch));
   if (!Part || Part->getParent() != Inner.getHeader() || !Part->hasOneUse() ||
       Part->getIncomingValueForBlock(H) != Sum || !Last ||
       Last->getParent() != Latch || !Last->hasNUses(2))
     return false;
+
+  // A wrapping addition of the same subtotal after each complete scan is
+  // part of the repeated sum. Neither its value nor the inner sum may feed
+  // any other operation, including the early-exit tests.
+  auto *End = dyn_cast<PHINode>(Last);
+  if (!End) {
+    auto *Bias = dyn_cast<BinaryOperator>(Last);
+    if (!Bias || Bias->getOpcode() != Instruction::Add ||
+        Bias->hasPoisonGeneratingFlags())
+      return false;
+    unsigned Invariant = L.isLoopInvariant(Bias->getOperand(1)) ? 1 : 0;
+    End = dyn_cast<PHINode>(Bias->getOperand(1 - Invariant));
+    if (!L.isLoopInvariant(Bias->getOperand(Invariant)) || !End ||
+        End->getParent() != Latch || !End->hasOneUse())
+      return false;
+  }
   auto *Add = dyn_cast<BinaryOperator>(Part->getIncomingValueForBlock(IL));
   if (!Add || Add->getOpcode() != Instruction::Add || Add->hasNoSignedWrap() ||
       Add->hasNoUnsignedWrap() || !Add->hasNUses(2) || Add->getParent() != IL ||
-      *Part->user_begin() != Add || Last->getIncomingValueForBlock(IL) != Add)
+      *Part->user_begin() != Add || End->getIncomingValueForBlock(IL) != Add)
     return false;
 
   auto *Exit = Br->getSuccessor(Cmp->getPredicate() != ICmpInst::ICMP_EQ);

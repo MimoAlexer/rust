@@ -54,3 +54,33 @@ pub fn dependent(mut state: u64) -> u64 {
     }
     total
 }
+
+// Recurrence results may be cached, but each access still depends on the
+// current bounds check. No table loads are issued in the priming loop.
+// CHECK-LABEL: @indexed_strings(
+// normal-NOT: @llvm.prefetch
+// enabled: prime:
+// enabled-NOT: load
+// enabled: udiv i64
+// enabled-NOT: load
+// enabled: store i64
+// enabled-NOT: load
+// enabled: br i1
+// enabled: load i64, ptr
+// enabled: call void @llvm.prefetch
+// CHECK: @{{.*}}panic_bounds_check
+#[no_mangle]
+pub fn indexed_strings(mut state: u64, size: usize, n: usize) -> String {
+    let mut values = Vec::new();
+    for x in 0..size {
+        values.push(x.to_string());
+    }
+    let mut text = String::new();
+    for _ in 0..n.max(1) {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+        let r = state % 131071;
+        text.push_str(&values[(r * r / 131071) as usize]);
+        text.push('_');
+    }
+    text
+}

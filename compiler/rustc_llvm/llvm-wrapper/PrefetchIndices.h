@@ -7,6 +7,7 @@
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/PassManager.h"
 #include "llvm/Passes/PassBuilder.h"
+#include "llvm/Transforms/Scalar/ADCE.h"
 
 namespace {
 using namespace llvm;
@@ -190,7 +191,25 @@ Value *boundedHint(Loop &L, IRBuilder<> &B, Value *Base, Value *Index,
   return B.CreateSelect(B.CreateICmpULT(Next, High), Next, Index);
 }
 
-bool prefetchIndex(GetElementPtrInst &G, Loop &L, const DominatorTree &DT) {
+// A wide initializer can exhaust the generic nonzero query's use budget.
+// A direct null check still proves the allocation succeeded on this edge.
+bool checkedAllocation(Value *Base, const BasicBlock *Use,
+                       const DominatorTree &DT) {
+  auto *Alloc = dyn_cast<CallInst>(Base);
+  if (!Alloc || !Alloc->hasRetAttr(Attribute::NoUndef))
+    return false;
+  auto *From = Alloc->getParent();
+  auto *Br = dyn_cast<CondBrInst>(From->getTerminator());
+  auto *Cmp = Br ? dyn_cast<ICmpInst>(Br->getCondition()) : nullptr;
+  if (!Cmp || !Cmp->isEquality() || Cmp->getOperand(0) != Base ||
+      !isa<ConstantPointerNull>(Cmp->getOperand(1)))
+    return false;
+  auto *Success = Br->getSuccessor(Cmp->getPredicate() == ICmpInst::ICMP_EQ);
+  return DT.dominates(BasicBlockEdge(From, Success), Use);
+}
+
+bool prefetchIndex(GetElementPtrInst &G, Loop &L, const DominatorTree &DT,
+                   bool &Reused) {
   if (!G.getType()->isPointerTy() ||
       !G.getPointerOperand()->getType()->isPointerTy() ||
       G.getNumIndices() != 1 || G.getAddressSpace() != 0 || !G.isInBounds() ||
@@ -205,7 +224,8 @@ bool prefetchIndex(GetElementPtrInst &G, Loop &L, const DominatorTree &DT) {
   TypeSize Size = DL.getTypeAllocSize(G.getSourceElementType());
   if (!Bound || Size.isScalable() || !Size || Size > 64 ||
       !isGuaranteedNotToBeUndefOrPoison(Base) ||
-      !isKnownNonZero(Base, SimplifyQuery(DL, &DT, nullptr, &G)))
+      (!isKnownNonZero(Base, SimplifyQuery(DL, &DT, nullptr, &G)) &&
+       !checkedAllocation(Base, G.getParent(), DT)))
     return false;
   bool Dynamic = Index->getOpcode() == Instruction::UDiv;
   if (Dynamic) {
@@ -294,12 +314,63 @@ bool prefetchIndex(GetElementPtrInst &G, Loop &L, const DominatorTree &DT) {
   if (Dynamic && (Phis.size() != 1 || !witnessRange(L, G, DT, Kills)))
     return false;
 
-  // Keep the prediction independent of the actual recurrence. Only the
-  // non-faulting prefetch observes its values; no load or check is moved.
+  // An innermost recurrence with a defined seed computes the same indices
+  // for both prefetch and access. Reuse its integer results while leaving the
+  // original bounds checks, loads and exceptional exits in place.
+  bool Reuse = Dynamic && Index->getParent() == L.getHeader() &&
+               Step->getParent() == L.getHeader() && Index != Step &&
+               !G.getFunction()->hasFnAttribute(Attribute::ReturnsTwice) &&
+               DL.getAllocaAddrSpace() == 0;
+  if (Reuse)
+    for (auto *BB : L.blocks())
+      for (auto &I : *BB)
+        if (auto *C = dyn_cast<CallBase>(&I))
+          if (C->isInlineAsm() || C->hasFnAttr(Attribute::ReturnsTwice) ||
+              C->getIntrinsicID() == Intrinsic::eh_sjlj_setjmp)
+            return false;
   IRBuilder<> B(Init->getTerminator());
   Value *Ahead = B.CreateFreeze(Seed);
-  for (unsigned i = 0; i < (Dynamic ? 16u : 12u); ++i)
-    Ahead = Expr.evaluate(B, Ahead, Step);
+  constexpr unsigned Width = 16;
+  static_assert(Width != 0 && (Width & (Width - 1)) == 0);
+  Value *Cell = nullptr;
+  Value *Actual = Index;
+  if (Reuse) {
+    // On entry to iteration t, the ring contains indices t..t+Width-1.
+    // Replace the consumed cell only on the path through G, which
+    // dominates the loop latch. All predictions use total arithmetic.
+    auto *Ty = B.getInt64Ty();
+    auto *First = &*G.getFunction()->getEntryBlock().getFirstInsertionPt();
+    B.SetInsertPoint(First);
+    auto *Queue = B.CreateAlloca(Ty, B.getInt64(Width), "indices");
+    auto *Prime =
+        Init->splitBasicBlock(Init->getTerminator()->getIterator(), "prime");
+    B.SetInsertPoint(Prime->getTerminator());
+    auto *I = B.CreatePHI(Ty, 2);
+    auto *V = B.CreatePHI(Ty, 2);
+    I->addIncoming(B.getInt64(0), Init);
+    V->addIncoming(Ahead, Init);
+    B.CreateStore(Expr.evaluate(B, V, Index),
+                  B.CreateInBoundsGEP(Ty, Queue, I));
+    Ahead = Expr.evaluate(B, V, Step);
+    auto *N = B.CreateAdd(I, B.getInt64(1));
+    V->addIncoming(Ahead, Prime);
+    I->addIncoming(N, Prime);
+    auto *Old = Prime->getTerminator();
+    B.CreateCondBr(B.CreateICmpULT(N, B.getInt64(Width)), Prime, L.getHeader());
+    Old->eraseFromParent();
+    auto *Pos = PHINode::Create(Ty, 2, "position", L.getHeader()->begin());
+    Pos->addIncoming(B.getInt64(0), Prime);
+    B.SetInsertPoint(Index);
+    Cell = B.CreateInBoundsGEP(Ty, Queue, Pos);
+    Actual = B.CreateLoad(Ty, Cell);
+    auto *After =
+        B.CreateAnd(B.CreateAdd(Pos, B.getInt64(1)), B.getInt64(Width - 1));
+    Pos->addIncoming(After, L.getLoopLatch());
+    Reused = true;
+  } else {
+    for (unsigned i = 0; i < (Dynamic ? Width : 12u); ++i)
+      Ahead = Expr.evaluate(B, Ahead, Step);
+  }
   SmallDenseMap<Value *, Value *, 4> M;
   M[Seed] = Ahead;
   for (auto *P : Phis)
@@ -313,8 +384,12 @@ bool prefetchIndex(GetElementPtrInst &G, Loop &L, const DominatorTree &DT) {
 
   B.SetInsertPoint(&G);
   Value *Next = Expr.evaluate(B, M[Expr.State], Index);
+  if (Reuse) {
+    Index->replaceAllUsesWith(Actual);
+    B.CreateStore(Next, Cell);
+  }
   if (Dynamic)
-    Next = boundedHint(L, B, Base, Index, Next, Kills);
+    Next = boundedHint(L, B, Base, Actual, Next, Kills);
   auto *Addr = B.CreateGEP(G.getSourceElementType(), Base, Next);
   if (Dynamic && Offset)
     Addr = B.CreatePtrAdd(Addr, B.getInt64(Offset));
@@ -341,6 +416,7 @@ struct PrefetchIndices : OptionalPassInfoMixin<PrefetchIndices> {
           Attribute::getNameFromAttrKind(A.getKindAsEnum())
               .starts_with("sanitize_"))
         return PreservedAnalyses::all();
+    bool Reused = false;
     auto &LI = AM.getResult<LoopAnalysis>(F);
     auto &DT = AM.getResult<DominatorTreeAnalysis>(F);
     for (auto &BB : F) {
@@ -349,8 +425,14 @@ struct PrefetchIndices : OptionalPassInfoMixin<PrefetchIndices> {
         continue;
       for (auto &I : BB)
         if (auto *G = dyn_cast<GetElementPtrInst>(&I);
-            G && prefetchIndex(*G, *L, DT))
+            G && prefetchIndex(*G, *L, DT, Reused)) {
+          if (Reused) {
+            // The original recurrence may now form a dead cycle.
+            AM.invalidate(F, PreservedAnalyses::none());
+            ADCEPass().run(F, AM);
+          }
           return PreservedAnalyses::none();
+        }
     }
     return PreservedAnalyses::all();
   }

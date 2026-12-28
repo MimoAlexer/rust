@@ -72,6 +72,7 @@
 #include "BatchTableLookups.h"
 #include "BatchTraversals.h"
 #include "ColdGrowth.h"
+#include "CompactPrivateFields.h"
 #include "FoldReadOnlyScans.h"
 #include "FoldRepeatedReductions.h"
 #include "ForwardArrayReduction.h"
@@ -1334,6 +1335,8 @@ extern "C" LLVMRustResult LLVMRustOptimize(
               MPM.addPass(createModuleToFunctionPassAdaptor(PrefetchIndices()));
               MPM.addPass(createModuleToFunctionPassAdaptor(
                   byte_sums::PackedByteSums()));
+              MPM.addPass(createModuleToFunctionPassAdaptor(
+                  compact_fields::CompactPrivateFields()));
             }
           });
         }

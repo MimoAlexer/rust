@@ -119,6 +119,45 @@ unsafe fn slice_buffer_to_str(buf: &[MaybeUninit<u8>], offset: usize) -> &str {
     unsafe { str::from_utf8_unchecked(written.assume_init_ref()) }
 }
 
+#[cfg(not(feature = "optimize_for_size"))]
+#[inline(always)]
+fn write_short_decimal(f: &mut fmt::Formatter<'_>, decimal: u32) -> fmt::Result {
+    use crate::ascii::Char;
+
+    static TRIPLES: [[Char; 3]; 1000] = {
+        let mut table = [[Char::Digit0; 3]; 1000];
+        let mut i = 0;
+        while i < table.len() {
+            table[i] = [
+                Char::digit((i / 100) as u8).unwrap(),
+                Char::digit((i / 10 % 10) as u8).unwrap(),
+                Char::digit((i % 10) as u8).unwrap(),
+            ];
+            i += 1;
+        }
+        table
+    };
+
+    if decimal < 10 {
+        return f.pad_integral(true, "", Char::digit(decimal as u8).unwrap().as_str());
+    }
+    let [x, y, z] = TRIPLES[(decimal % 1000) as usize];
+    if decimal < 100 {
+        return f.pad_integral(true, "", [y, z].as_str());
+    }
+    if decimal < 1000 {
+        return f.pad_integral(true, "", [x, y, z].as_str());
+    }
+    let [a, b, c] = TRIPLES[(decimal / 1000) as usize];
+    if decimal < 10_000 {
+        return f.pad_integral(true, "", [c, x, y, z].as_str());
+    }
+    if decimal < 100_000 {
+        return f.pad_integral(true, "", [b, c, x, y, z].as_str());
+    }
+    f.pad_integral(true, "", [a, b, c, x, y, z].as_str())
+}
+
 macro_rules! impl_Display {
     ($($Signed:ident, $Unsigned:ident),* ; as $T:ident into $fmt_fn:ident) => {
 
@@ -137,6 +176,13 @@ macro_rules! impl_Display {
             fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
                 #[cfg(not(feature = "optimize_for_size"))]
                 {
+                    let decimal = *self as u64;
+                    if size_of::<Self>() <= size_of::<u64>()
+                        && core::intrinsics::is_val_statically_known(decimal < 1_000_000)
+                        && decimal < 1_000_000
+                    {
+                        return write_short_decimal(f, decimal as u32);
+                    }
                     const MAX_DEC_N: usize = $Unsigned::MAX.ilog10() as usize + 1;
                     // Buffer decimals for self with right alignment.
                     let mut buf = [MaybeUninit::<u8>::uninit(); MAX_DEC_N];
@@ -159,6 +205,13 @@ macro_rules! impl_Display {
             fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
                 #[cfg(not(feature = "optimize_for_size"))]
                 {
+                    let decimal = *self as u64;
+                    if size_of::<Self>() <= size_of::<u64>()
+                        && core::intrinsics::is_val_statically_known(decimal < 1_000_000)
+                        && decimal < 1_000_000
+                    {
+                        return write_short_decimal(f, decimal as u32);
+                    }
                     const MAX_DEC_N: usize = $Unsigned::MAX.ilog10() as usize + 1;
                     // Buffer decimals for self with right alignment.
                     let mut buf = [MaybeUninit::<u8>::uninit(); MAX_DEC_N];

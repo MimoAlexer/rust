@@ -63,7 +63,18 @@ macro_rules! argument_new {
 impl Argument<'_> {
     #[inline]
     pub const fn new_display<T: Display>(x: &T) -> Argument<'_> {
-        argument_new!(T, x, <T as Display>::fmt)
+        #[cfg_attr(not(feature = "optimize_for_size"), inline(always))]
+        unsafe fn format<T: Display>(ptr: NonNull<()>, fmt: &mut Formatter<'_>) -> Result {
+            // SAFETY: The callback is paired with its original &'a T.
+            T::fmt(unsafe { ptr.cast::<T>().as_ref() }, fmt)
+        }
+        Argument {
+            ty: ArgumentType::Placeholder {
+                value: NonNull::<T>::from_ref(x).cast(),
+                formatter: format::<T>,
+                _lifetime: PhantomData,
+            },
+        }
     }
     #[inline]
     pub const fn new_debug<T: Debug>(x: &T) -> Argument<'_> {

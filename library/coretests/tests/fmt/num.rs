@@ -282,6 +282,15 @@ fn test_format_int_exp_precision() {
 }
 
 #[test]
+fn short_decimal_groups() {
+    for n in [0u64, 9, 10, 99, 100, 999, 1000, 1005, 9999, 10000, 99001, 100000, 999999] {
+        let bounded = std::hint::black_box(n) % 1_000_000;
+        assert_eq!(format!("{bounded}"), n.to_string());
+        assert_eq!(format!("{:+08}", bounded as i64), format!("{:+08}", std::hint::black_box(n)));
+    }
+}
+
+#[test]
 fn test_format_int_flags() {
     assert_eq!(format!("{:3}", 1), "  1");
     assert_eq!(format!("{:>3}", 1), "  1");

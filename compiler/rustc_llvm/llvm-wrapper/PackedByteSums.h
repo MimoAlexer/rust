@@ -1,15 +1,21 @@
 // Evaluate separable, positive three-tap sums of overlapping byte vectors.
-// Each pair of result bytes shares the middle two inputs. Use independent
-// i16 lanes for even and odd outputs, with no additional memory accesses.
+// Each pair of result bytes shares the middle two inputs. Pack them into
+// independent lanes without any additional memory accesses.
 #pragma once
 
 #include "llvm/ADT/StringExtras.h"
+#include "llvm/Analysis/LoopInfo.h"
+#include "llvm/Analysis/ScalarEvolution.h"
+#include "llvm/Analysis/TargetTransformInfo.h"
 #include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/Instructions.h"
+#include "llvm/IR/IntrinsicsX86.h"
 #include "llvm/IR/Module.h"
 #include "llvm/IR/PassManager.h"
+#include "llvm/Support/MathExtras.h"
 #include "llvm/Transforms/Utils/Local.h"
+#include "llvm/Transforms/Utils/LoopUtils.h"
 
 namespace {
 namespace byte_sums {
@@ -24,6 +30,10 @@ struct Row {
 using Rows = SmallVector<Row, 4>;
 
 unsigned shiftAmount(Value *V) {
+  if (auto *K = dyn_cast<ConstantInt>(V))
+    return K->getLimitedValue(9);
+  if (!V->getType()->isVectorTy())
+    return 9;
   if (auto *C = dyn_cast<Constant>(V))
     if (auto *K = dyn_cast_or_null<ConstantInt>(C->getSplatValue()))
       return K->getLimitedValue(9);
@@ -46,10 +56,12 @@ bool collect(Value *V, BasicBlock *BB, Rows &Input, unsigned Shift = 0,
   if (!isa<ZExtInst>(I) || I->hasNonNeg())
     return false;
   auto *Load = dyn_cast<LoadInst>(I->getOperand(0));
+  // Scalar matching proposes a width only. Revalidate the actual vector
+  // loads and their bases before doing any rewriting.
   if (!Load || !Load->isSimple() || !Load->hasOneUse() ||
       Load->getParent() != BB || Load->getPointerAddressSpace() != 0 ||
       !Load->getType()->isIntOrIntVectorTy(8) ||
-      Load->hasMetadataOtherThanDebugLoc())
+      (Load->getType()->isVectorTy() && Load->hasMetadataOtherThanDebugLoc()))
     return false;
 
   unsigned Offset = 0;
@@ -69,7 +81,8 @@ bool collect(Value *V, BasicBlock *BB, Rows &Input, unsigned Shift = 0,
     if (auto *Arg = dyn_cast<Argument>(Base);
         Arg && !Arg->hasAttribute(Attribute::NoUndef))
       return false;
-    if (Input.size() == 8 || !isGuaranteedNotToBeUndefOrPoison(Base))
+    if (Input.size() == 8 || (Load->getType()->isVectorTy() &&
+                              !isGuaranteedNotToBeUndefOrPoison(Base)))
       return false;
     Input.push_back({Base});
     R = Input.end() - 1;
@@ -81,11 +94,61 @@ bool collect(Value *V, BasicBlock *BB, Rows &Input, unsigned Shift = 0,
   return true;
 }
 
-bool combine(TruncInst *Root) {
+// Compute the upper estimate P by averaging equally weighted groups.
+// Each pairwise average rounds up by at most 1/2. With N levels,
+// 0 <= P*2^N - S <= N*2^(N-1) for the exact sum S. Adding 2^N-1 still
+// fits in a byte when N <= 6. Thus S modulo 256 suffices to recover the
+// exact correction P - floor(S/2^N), without widening any lane.
+Value *roundedByteSum(IRBuilder<> &B, Rows &Input, unsigned N,
+                      FixedVectorType *VT) {
+  auto Average = VT->getNumElements() == 16 ? Intrinsic::x86_sse2_pavg_b
+                                            : Intrinsic::x86_avx2_pavg_b;
+  Value *Mean[7] = {}, *Terms[7] = {};
+  unsigned Highest = 0;
+  for (auto &R : Input)
+    for (unsigned I = 0; I < 3; ++I) {
+      // Both calculations must see the same value for each byte.
+      Value *V = B.CreateFreeze(R.Loads[I]);
+      unsigned J = Log2_32(R.Weight[I]);
+      Highest = std::max(Highest, J);
+      auto &Bin = Terms[J];
+      Bin = Bin ? B.CreateAdd(Bin, V) : V;
+      // The processed weight never exceeds 2^N, so J cannot exceed N.
+      while (Mean[J]) {
+        V = B.CreateIntrinsic(Average, {}, {Mean[J], V});
+        Mean[J] = nullptr;
+        ++J;
+      }
+      Mean[J] = V;
+    }
+  Value *Low = Terms[Highest];
+  while (Highest) {
+    Low = B.CreateAdd(Low, Low);
+    --Highest;
+    if (Terms[Highest])
+      Low = B.CreateAdd(Low, Terms[Highest]);
+  }
+  auto C = [&](unsigned X) {
+    return ConstantVector::getSplat(VT->getElementCount(), B.getInt8(X));
+  };
+  auto *Upper = B.CreateOr(B.CreateShl(Mean[N], C(N)), C((1u << N) - 1));
+  auto *Correction = B.CreateLShr(B.CreateSub(Upper, Low), C(N));
+  return B.CreateSub(Mean[N], Correction);
+}
+
+enum class Mode { SelectWidth, Portable, AVX2 };
+
+bool combine(TruncInst *Root, Mode M) {
   auto *VT = dyn_cast<FixedVectorType>(Root->getType());
   auto *Div = dyn_cast<BinaryOperator>(Root->getOperand(0));
-  if (!VT || !VT->getElementType()->isIntegerTy(8) ||
-      VT->getNumElements() != 16 || Root->hasNoSignedWrap() || !Div ||
+  if (M == Mode::SelectWidth) {
+    if (!Root->getType()->isIntegerTy(8))
+      return false;
+  } else if (!VT || !VT->getElementType()->isIntegerTy(8) ||
+             (VT->getNumElements() != 16 &&
+              (M == Mode::Portable || VT->getNumElements() != 32)))
+    return false;
+  if (Root->hasNoSignedWrap() || !Div ||
       !Div->getType()->isIntOrIntVectorTy(16) ||
       Div->getOpcode() != Instruction::LShr || Div->isExact() ||
       !Div->hasOneUse() || Div->getParent() != Root->getParent())
@@ -125,8 +188,15 @@ bool combine(TruncInst *Root) {
     if (I->mayHaveSideEffects() || I->isAtomic() || isa<CallBase>(I))
       return false;
 
+  if (M == Mode::SelectWidth)
+    return true;
   IRBuilder<> B(Root);
-  auto *Words = FixedVectorType::get(B.getInt16Ty(), 8);
+  if (N <= 6 && Total == (1u << N)) {
+    Root->replaceAllUsesWith(roundedByteSum(B, Input, N, VT));
+    RecursivelyDeleteTriviallyDeadInstructions(Root);
+    return true;
+  }
+  auto *Words = FixedVectorType::get(B.getInt16Ty(), VT->getNumElements() / 2);
   auto C = [&](unsigned X) {
     return ConstantVector::getSplat(Words->getElementCount(), B.getInt16(X));
   };
@@ -165,7 +235,11 @@ bool combine(TruncInst *Root) {
 }
 
 struct PackedByteSums : OptionalPassInfoMixin<PackedByteSums> {
-  PreservedAnalyses run(Function &F, FunctionAnalysisManager &) {
+  enum Stage { SelectWidth, Fold };
+  Stage Current;
+  explicit PackedByteSums(Stage S = Fold) : Current(S) {}
+
+  PreservedAnalyses run(Function &F, FunctionAnalysisManager &AM) {
     const auto &DL = F.getDataLayout();
     if (F.getParent()->getTargetTriple().getArch() != Triple::x86_64 ||
         !DL.isLittleEndian() || DL.getIndexSizeInBits(0) != 64 ||
@@ -180,18 +254,53 @@ struct PackedByteSums : OptionalPassInfoMixin<PackedByteSums> {
         F.hasFnAttribute(Attribute::SanitizeHWAddress) ||
         F.hasFnAttribute(Attribute::SanitizeMemTag))
       return PreservedAnalyses::all();
+    bool AVX2 = false, DisableWide = false;
     if (F.hasFnAttribute("target-features"))
       for (auto Flag : llvm::split(
-               F.getFnAttribute("target-features").getValueAsString(), ','))
+               F.getFnAttribute("target-features").getValueAsString(), ',')) {
         if (Flag == "-sse2" || Flag == "-sse" || Flag == "+soft-float")
           return PreservedAnalyses::all();
+        AVX2 |= Flag == "+avx2";
+        DisableWide |= Flag == "-ssse3" || Flag == "-sse3" ||
+                       Flag == "-sse4.1" || Flag == "-sse4.2" ||
+                       Flag == "-avx" || Flag == "-avx2";
+      }
+    Mode M = Mode::Portable;
+    if (AVX2 && !DisableWide &&
+        AM.getResult<TargetIRAnalysis>(F).getRegisterBitWidth(
+            TargetTransformInfo::RGK_FixedWidthVector) ==
+            TypeSize::getFixed(256))
+      M = Mode::AVX2;
+    if (Current == SelectWidth) {
+      if (M == Mode::Portable || F.hasProfileData())
+        return PreservedAnalyses::all();
+      M = Mode::SelectWidth;
+    }
     bool Changed = false;
     for (auto &BB : F)
-      for (auto &I : BB)
-        if (auto *S = dyn_cast<StoreInst>(&I); S && S->isSimple())
-          if (auto *T = dyn_cast<TruncInst>(S->getValueOperand());
-              T && T->hasOneUse() && T->getParent() == &BB && T->comesBefore(S))
-            Changed |= combine(T);
+      for (auto &I : BB) {
+        auto *S = dyn_cast<StoreInst>(&I);
+        if (!S || !S->isSimple())
+          continue;
+        auto *T = dyn_cast<TruncInst>(S->getValueOperand());
+        if (!T || !T->hasOneUse() || T->getParent() != &BB ||
+            !T->comesBefore(S) || !combine(T, M))
+          continue;
+        if (M == Mode::SelectWidth) {
+          // The vectorizer normally sees i16 arithmetic. A packed result
+          // fits twice as many pixels per register. Keep its legality checks
+          // and any explicit loop attributes intact.
+          auto *L = AM.getResult<LoopAnalysis>(F).getLoopFor(&BB);
+          if (!L || L->getNumBlocks() != 1 || L->getLoopLatch() != &BB ||
+              L->getLoopID() ||
+              AM.getResult<ScalarEvolutionAnalysis>(F)
+                      .getSmallConstantTripCount(L) < 128)
+            continue;
+          addStringMetadataToLoop(L, "llvm.loop.vectorize.width", 32);
+          addStringMetadataToLoop(L, "llvm.loop.interleave.count", 1);
+        }
+        Changed = true;
+      }
     return Changed ? PreservedAnalyses::none() : PreservedAnalyses::all();
   }
 };

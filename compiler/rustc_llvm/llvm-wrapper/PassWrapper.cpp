@@ -1348,6 +1348,8 @@ extern "C" LLVMRustResult LLVMRustOptimize(
                   if (EnableBatchLoops) {
                     FPM.addPass(array_reductions::ForwardArrayReduction());
                     FPM.addPass(table_lookups::BatchTableLookups());
+                    FPM.addPass(byte_sums::PackedByteSums(
+                        byte_sums::PackedByteSums::SelectWidth));
                   }
                   FPM.addPass(IndependentSweeps(EnableBatchLoops));
                 }

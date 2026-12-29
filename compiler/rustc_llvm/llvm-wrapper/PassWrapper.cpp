@@ -15,6 +15,7 @@
 #include "llvm/CodeGen/CommandFlags.h"
 #include "llvm/IR/AssemblyAnnotationWriter.h"
 #include "llvm/IR/AutoUpgrade.h"
+#include "llvm/IR/Dominators.h"
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/LegacyPassManager.h"
 #include "llvm/IR/PassManager.h"
@@ -55,6 +56,7 @@
 #if LLVM_VERSION_GE(23, 0)
 #include "llvm/Transforms/Utils/AssignGUID.h"
 #endif
+#include "llvm/Transforms/Utils/BasicBlockUtils.h"
 #include "llvm/Transforms/Utils/CanonicalizeAliases.h"
 #include "llvm/Transforms/Utils/FunctionImportUtils.h"
 #include "llvm/Transforms/Utils/NameAnonGlobals.h"
@@ -683,6 +685,72 @@ void LLVMSelfProfileInitializeCallbacks(
 
 #if LLVM_VERSION_GE(23, 0)
 namespace {
+// A continue can leave one accumulator unchanged on one backedge while
+// both backedges advance the same induction variable. Block splitting
+// during loop simplification can then obscure a short constant trip count.
+// Give the ordinary loop optimizer one backedge and let it choose whether
+// to unroll. No memory operations or checks are moved.
+struct JoinLoopBackedges : OptionalPassInfoMixin<JoinLoopBackedges> {
+  PreservedAnalyses run(Function &F, FunctionAnalysisManager &AM) {
+    if (F.hasOptSize() || F.size() < 4)
+      return PreservedAnalyses::all();
+    for (BasicBlock &BB : F) {
+      if (!isa<PHINode>(BB.front()) || BB.isEHPad() || BB.hasAddressTaken())
+        continue;
+      auto *Br = dyn_cast<CondBrInst>(BB.getTerminator());
+      auto *Cmp = Br ? dyn_cast<ICmpInst>(Br->getCondition()) : nullptr;
+      if (!Cmp || !Cmp->isEquality())
+        continue;
+      auto *IV = dyn_cast<PHINode>(Cmp->getOperand(0));
+      auto *End = dyn_cast<ConstantInt>(Cmp->getOperand(1));
+      if (!IV || IV->getParent() != &BB || IV->getNumIncomingValues() != 3 ||
+          !End || End->getBitWidth() > 64)
+        continue;
+      unsigned Init = 0;
+      while (Init < 3 && !isa<ConstantInt>(IV->getIncomingValue(Init)))
+        ++Init;
+      if (Init == 3)
+        continue;
+
+      unsigned I = (Init + 1) % 3, J = (Init + 2) % 3;
+      auto *Add = dyn_cast<BinaryOperator>(IV->getIncomingValue(I));
+      if (!Add || Add != IV->getIncomingValue(J) ||
+          Add->getOpcode() != Instruction::Add || Add->getOperand(0) != IV)
+        continue;
+      auto *Step = dyn_cast<ConstantInt>(Add->getOperand(1));
+      auto Start =
+          cast<ConstantInt>(IV->getIncomingValue(Init))->getZExtValue();
+      if (!Step || Step->isZero() || Start >= End->getZExtValue())
+        continue;
+      auto Distance = End->getZExtValue() - Start;
+      auto Stride = Step->getZExtValue();
+      if (Distance % Stride || Distance / Stride > 8 || Distance == Stride)
+        continue;
+
+      auto *A = IV->getIncomingBlock(I), *B = IV->getIncomingBlock(J);
+      if (A == B || !isa<UncondBrInst>(A->getTerminator()) ||
+          !isa<UncondBrInst>(B->getTerminator()) ||
+          A->getTerminator()->getMetadata(LLVMContext::MD_loop) ||
+          B->getTerminator()->getMetadata(LLVMContext::MD_loop))
+        continue;
+      if (!any_of(BB.phis(), [&](PHINode &P) {
+            return P.getIncomingValueForBlock(A) == &P ||
+                   P.getIncomingValueForBlock(B) == &P;
+          }))
+        continue;
+
+      auto &DT = AM.getResult<DominatorTreeAnalysis>(F);
+      if (!DT.isReachableFromEntry(&BB) ||
+          DT.dominates(&BB, IV->getIncomingBlock(Init)) ||
+          !DT.dominates(&BB, A) || !DT.dominates(&BB, B))
+        continue;
+      if (SplitBlockPredecessors(&BB, {A, B}, ".latch"))
+        return PreservedAnalyses::none();
+    }
+    return PreservedAnalyses::all();
+  }
+};
+
 // A stack slot can receive a constant discriminant on some branches
 // and an opaque call result on others. Forward the constants and keep
 // the load only on edges where the value is still unknown.
@@ -1175,6 +1243,16 @@ extern "C" LLVMRustResult LLVMRustOptimize(
 #if LLVM_VERSION_GE(23, 0)
       if (OptLevel == OptimizationLevel::O3 &&
           TargetTriple.getArch() == Triple::x86_64) {
+        // Use the first peephole hook, before loop simplification.
+        if (!IsLTO)
+          PB.registerPeepholeEPCallback(
+              [First = true](FunctionPassManager &FPM,
+                             OptimizationLevel Level) mutable {
+                if (First && Level == OptimizationLevel::O3) {
+                  FPM.addPass(JoinLoopBackedges());
+                  First = false;
+                }
+              });
         PB.registerScalarOptimizerLateEPCallback(
             [](FunctionPassManager &FPM, OptimizationLevel Level) {
               if (Level == OptimizationLevel::O3)

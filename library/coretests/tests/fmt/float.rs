@@ -1,6 +1,16 @@
 use core::fmt::{self, Write};
 
 #[test]
+fn short_fixed_precision() {
+    assert_eq!(format!("{:.4}", 0.03125_f64), "0.0312");
+    assert_eq!(format!("{:.4}", 0.03125_f64.next_up()), "0.0313");
+    assert_eq!(format!("{:.4}", 0.09375_f32), "0.0938");
+    assert_eq!(format!("{:.4}", -f64::from_bits(1)), "-0.0000");
+    assert_eq!(format!("{:.4}", (1.0_f64 / 16384.0).next_down()), "0.0001");
+    assert_eq!(format!("{:.4}", 281_474_976_710_656.0_f64.next_down()), "281474976710655.9688");
+}
+
+#[test]
 fn test_format_f64() {
     assert_eq!("1", format!("{:.0}", 1.0f64));
     assert_eq!("9", format!("{:.0}", 9.4f64));

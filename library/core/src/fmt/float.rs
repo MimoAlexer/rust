@@ -30,6 +30,62 @@ macro_rules! impl_general_format {
 impl_general_format! { f16 }
 impl_general_format! { f32 f64 }
 
+// Round a short fixed-point decimal directly in integer arithmetic.
+#[cfg(not(feature = "optimize_for_size"))]
+fn try_small_fixed<T: flt2dec::DecodableFloat>(
+    fmt: &mut Formatter<'_>,
+    num: &T,
+    precision: u16,
+) -> Option<Result> {
+    use crate::ascii::Char;
+
+    if fmt.options.width != 0 {
+        return None;
+    }
+    let &factor = [1, 5, 25, 125, 625].get(usize::from(precision))?;
+    let (mantissa, exponent, sign) = num.integer_decode();
+    let shift = -exponent - precision as i16;
+    if shift <= 0 {
+        // Also excludes infinities and NaNs.
+        return None;
+    }
+
+    // |num| * 10^p = mantissa * 5^p / 2^shift. The numerator is below
+    // 2^63 even for a 53-bit mantissa, so the rounding bias always fits.
+    let numerator = mantissa * factor;
+    let mut value = if shift >= 64 {
+        0
+    } else {
+        // Round half to even by biasing odd quotients one unit higher.
+        let half = 1u64 << (shift - 1);
+        (numerator + (half - 1) + ((numerator >> shift) & 1)) >> shift
+    };
+
+    let mut buf = [Char::Digit0; 20];
+    let mut start = buf.len();
+    let point = start - usize::from(precision);
+    loop {
+        if start == point && precision != 0 {
+            start -= 1;
+            buf[start] = Char::FullStop;
+        }
+        start -= 1;
+        buf[start] = Char::digit((value % 10) as u8).unwrap();
+        value /= 10;
+        if value == 0 && start < point {
+            break;
+        }
+    }
+    let prefix = if sign < 0 {
+        fmt.buf.write_str("-")
+    } else if fmt.sign_plus() {
+        fmt.buf.write_str("+")
+    } else {
+        Ok(())
+    };
+    Some(prefix.and_then(|()| fmt.buf.write_str(buf[start..].as_str())))
+}
+
 // Don't inline this so callers don't use the stack space this function
 // requires unless they have to.
 #[inline(never)]
@@ -42,6 +98,11 @@ fn float_to_decimal_common_exact<T>(
 where
     T: flt2dec::DecodableFloat,
 {
+    #[cfg(not(feature = "optimize_for_size"))]
+    if let Some(result) = try_small_fixed(fmt, num, precision) {
+        return result;
+    }
+
     let mut buf: [MaybeUninit<u8>; 1024] = [MaybeUninit::uninit(); 1024]; // enough for f32 and f64
     let mut parts: [MaybeUninit<numfmt::Part<'_>>; 4] = [MaybeUninit::uninit(); 4];
     let formatted = flt2dec::to_exact_fixed_str(

@@ -683,6 +683,67 @@ void LLVMSelfProfileInitializeCallbacks(
 
 #if LLVM_VERSION_GE(23, 0)
 namespace {
+// A stack slot can receive a constant discriminant on some branches
+// and an opaque call result on others. Forward the constants and keep
+// the load only on edges where the value is still unknown.
+struct ForwardStackTags : OptionalPassInfoMixin<ForwardStackTags> {
+  static bool forward(BasicBlock &BB) {
+    auto Pos = BB.getFirstNonPHIIt();
+    auto *Tag = dyn_cast<LoadInst>(&*Pos);
+    if (!Tag || !Tag->isSimple() || !Tag->getType()->isIntegerTy() ||
+        !Tag->hasOneUse())
+      return false;
+    auto *Slot = dyn_cast<AllocaInst>(Tag->getPointerOperand());
+    if (!Slot || !Slot->isStaticAlloca())
+      return false;
+
+    SmallVector<std::pair<BasicBlock *, Value *>, 4> Incoming;
+    unsigned Known = 0;
+    for (BasicBlock *Pred : predecessors(&BB)) {
+      auto *Br = dyn_cast<UncondBrInst>(Pred->getTerminator());
+      // Bound the number of copies introduced at a large merge.
+      if (!Br || Pred == &BB || Incoming.size() == 6)
+        return false;
+      auto *Store = dyn_cast_or_null<StoreInst>(Br->getPrevNode());
+      Value *V = nullptr;
+      if (Store && Store->isSimple() && Store->getPointerOperand() == Slot &&
+          Store->getValueOperand()->getType() == Tag->getType() &&
+          isa<ConstantInt>(Store->getValueOperand())) {
+        V = Store->getValueOperand();
+        ++Known;
+      }
+      Incoming.emplace_back(Pred, V);
+    }
+    if (Known < 2 || Known == Incoming.size())
+      return false;
+
+    auto *Phi = PHINode::Create(Tag->getType(), Incoming.size(), "tag", Pos);
+    Phi->setDebugLoc(Tag->getDebugLoc());
+    for (auto [Pred, V] : Incoming) {
+      if (!V) {
+        // Only PHIs and an unconditional branch separate the two sites.
+        // Leave any loop- or scope-specific metadata behind.
+        IRBuilder<> B(Pred->getTerminator());
+        B.SetCurrentDebugLocation(Tag->getDebugLoc());
+        V = B.CreateAlignedLoad(Tag->getType(), Slot, Tag->getAlign());
+      }
+      Phi->addIncoming(V, Pred);
+    }
+    Tag->replaceAllUsesWith(Phi);
+    Tag->eraseFromParent();
+    return true;
+  }
+
+  PreservedAnalyses run(Function &F, FunctionAnalysisManager &) {
+    if (F.hasOptSize() || F.size() < 4)
+      return PreservedAnalyses::all();
+    bool Changed = false;
+    for (BasicBlock &BB : F)
+      Changed |= forward(BB);
+    return Changed ? PreservedAnalyses::none() : PreservedAnalyses::all();
+  }
+};
+
 // A table walk often loads the next index from table[index + offset].
 // On x86-64 put the independent offset into the base address. This lets
 // the next load consume the preceding result without a dependent add.
@@ -1111,6 +1172,16 @@ extern "C" LLVMRustResult LLVMRustOptimize(
     if (!NoPrepopulatePasses) {
       PB.registerPipelineStartEPCallback(PipelineStartEPCallback);
       PB.registerOptimizerLastEPCallback(OptimizerLastEPCallback);
+#if LLVM_VERSION_GE(23, 0)
+      if (OptLevel == OptimizationLevel::O3 &&
+          TargetTriple.getArch() == Triple::x86_64) {
+        PB.registerScalarOptimizerLateEPCallback(
+            [](FunctionPassManager &FPM, OptimizationLevel Level) {
+              if (Level == OptimizationLevel::O3)
+                FPM.addPass(ForwardStackTags());
+            });
+      }
+#endif
 
       // The pre-link pipelines don't support O0 and require using
       // buildO0DefaultPipeline() instead. At the same time, the LTO pipelines

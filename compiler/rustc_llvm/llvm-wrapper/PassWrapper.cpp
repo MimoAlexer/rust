@@ -6,13 +6,16 @@
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Analysis/Lint.h"
+#include "llvm/Analysis/LoopInfo.h"
 #include "llvm/Analysis/RuntimeLibcallInfo.h"
 #include "llvm/Analysis/TargetLibraryInfo.h"
+#include "llvm/Analysis/ValueTracking.h"
 #include "llvm/Bitcode/BitcodeWriter.h"
 #include "llvm/Bitcode/BitcodeWriterPass.h"
 #include "llvm/CodeGen/CommandFlags.h"
 #include "llvm/IR/AssemblyAnnotationWriter.h"
 #include "llvm/IR/AutoUpgrade.h"
+#include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/LegacyPassManager.h"
 #include "llvm/IR/PassManager.h"
 #include "llvm/IR/Verifier.h"
@@ -678,6 +681,81 @@ void LLVMSelfProfileInitializeCallbacks(
   });
 }
 
+#if LLVM_VERSION_GE(23, 0)
+namespace {
+// A table walk often loads the next index from table[index + offset].
+// On x86-64 put the independent offset into the base address. This lets
+// the next load consume the preceding result without a dependent add.
+struct SplitTableIndex : OptionalPassInfoMixin<SplitTableIndex> {
+  // Avoid adding address calculations to independent gathers. In an
+  // unrolled walk the previous result can be a load instead of a PHI.
+  static bool followsTable(Value *V, Value *Base, Loop &L) {
+    auto IsTableLoad = [&](Value *X) {
+      auto *Load = dyn_cast<LoadInst>(X);
+      return Load && L.contains(Load) &&
+             getUnderlyingObject(Load->getPointerOperand()) ==
+                 getUnderlyingObject(Base);
+    };
+    if (auto *Phi = dyn_cast<PHINode>(V))
+      return L.contains(Phi) && any_of(Phi->incoming_values(), IsTableLoad);
+    return IsTableLoad(V);
+  }
+
+  PreservedAnalyses run(Function &F, FunctionAnalysisManager &AM) {
+    if (F.hasOptSize() || F.getDataLayout().getIndexSizeInBits(0) != 64)
+      return PreservedAnalyses::all();
+
+    bool Changed = false;
+    for (BasicBlock &BB : F) {
+      for (Instruction &I : BB) {
+        auto *GEP = dyn_cast<GetElementPtrInst>(&I);
+        if (!GEP || GEP->getNumIndices() != 1 ||
+            GEP->getPointerAddressSpace() || !GEP->hasOneUse())
+          continue;
+        auto *Load = dyn_cast<LoadInst>(*GEP->user_begin());
+        if (!Load || !Load->isSimple() || !Load->getType()->isIntegerTy(32))
+          continue;
+        auto *Sum = dyn_cast<BinaryOperator>(GEP->getOperand(1));
+        if (!Sum || Sum->getOpcode() != Instruction::Add ||
+            !Sum->getType()->isIntegerTy(64))
+          continue;
+        auto *Index = dyn_cast<ZExtInst>(Sum->getOperand(0));
+        auto *Offset = dyn_cast<ZExtInst>(Sum->getOperand(1));
+        if (!Index || !Offset)
+          continue;
+        if (Offset->getSrcTy() == Load->getType())
+          std::swap(Index, Offset);
+        if (Index->getSrcTy() != Load->getType() ||
+            !Offset->getSrcTy()->isIntegerTy(8) ||
+            F.getDataLayout().getTypeAllocSize(GEP->getSourceElementType()) !=
+                TypeSize::getFixed(4))
+          continue;
+
+        Loop *L = AM.getResult<LoopAnalysis>(F).getLoopFor(&BB);
+        if (!L || !L->isLoopInvariant(GEP->getPointerOperand()) ||
+            !followsTable(Index->getOperand(0), GEP->getPointerOperand(), *L))
+          continue;
+
+        // Both components are nonnegative and their scaled sum fits in
+        // i64. The intermediate address lies between the original base
+        // and final address. Other uses of the sum, e.g. a bounds check,
+        // still see the original value.
+        IRBuilder<> B(GEP);
+        Value *Base = B.CreateGEP(GEP->getSourceElementType(),
+                                  GEP->getPointerOperand(), Offset);
+        GEP->setOperand(0, Base);
+        GEP->setOperand(1, Index);
+        if (Sum->use_empty())
+          Sum->eraseFromParent();
+        Changed = true;
+      }
+    }
+    return Changed ? PreservedAnalyses::none() : PreservedAnalyses::all();
+  }
+};
+} // namespace
+#endif
+
 enum class LLVMRustOptStage {
   PreLinkNoLTO,
   PreLinkThinLTO,
@@ -1080,6 +1158,12 @@ extern "C" LLVMRustResult LLVMRustOptimize(
           break;
         }
       }
+#if LLVM_VERSION_GE(23, 0)
+      if (OptLevel == OptimizationLevel::O3 &&
+          TargetTriple.getArch() == Triple::x86_64 &&
+          (IsLTO || OptStage == LLVMRustOptStage::PreLinkNoLTO))
+        MPM.addPass(createModuleToFunctionPassAdaptor(SplitTableIndex()));
+#endif
     } else {
       // We're not building any of the default pipelines but we still want to
       // add the verifier, instrumentation, etc passes if they were requested

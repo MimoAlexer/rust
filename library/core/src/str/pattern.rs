@@ -504,6 +504,10 @@ unsafe impl<'a> Searcher<'a> for CharSearcher<'a> {
                 // find something. When we find something the `finger` will be set
                 // to a UTF8 boundary.
                 self.finger += index + 1;
+                // An ASCII byte always spans a complete UTF-8 character.
+                if self.utf8_size == 1 {
+                    return Some((self.finger - 1, self.finger));
+                }
                 if self.finger >= self.utf8_size() {
                     let found_char = self.finger - self.utf8_size();
                     if let Some(slice) = self.haystack.as_bytes().get(found_char..self.finger) {
@@ -557,6 +561,10 @@ unsafe impl<'a> ReverseSearcher<'a> for CharSearcher<'a> {
                 // we searched a slice that was offset by self.finger,
                 // add self.finger to recoup the original index
                 let index = self.finger + index;
+                if self.utf8_size == 1 {
+                    self.finger_back = index;
+                    return Some((index, index + 1));
+                }
                 // memrchr will return the index of the byte we wish to
                 // find. In case of an ASCII character, this is indeed
                 // were we wish our new finger to be ("after" the found

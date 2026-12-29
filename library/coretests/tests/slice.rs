@@ -1817,6 +1817,21 @@ fn select_nth_unstable_past_length() {
 pub mod memchr {
     use core::slice::memchr::{memchr, memrchr};
 
+    #[test]
+    fn both_ends_across_block_boundaries() {
+        let mut data = [0; 65];
+        for i in [15, 16, 32, 63] {
+            data[i] = 0xff;
+        }
+        for start in 0..=data.len() {
+            for end in start..=data.len() {
+                let part = &data[start..end];
+                assert_eq!(memchr(0xff, part), part.iter().position(|&x| x == 0xff));
+                assert_eq!(memrchr(0xff, part), part.iter().rposition(|&x| x == 0xff));
+            }
+        }
+    }
+
     // test fallback implementations on all platforms
     #[test]
     fn matches_one() {

@@ -58,6 +58,20 @@ const fn memchr_aligned(x: u8, text: &[u8]) -> Option<usize> {
         if const {
             memchr_naive(x, text)
         } else {
+            if cfg!(all(target_arch = "x86_64", target_feature = "sse2")) {
+                use crate::simd::cmp::SimdPartialEq;
+                use crate::simd::u8x16;
+
+                let needle = u8x16::splat(x);
+                let (blocks, tail) = text.as_chunks::<16>();
+                for (i, block) in blocks.iter().enumerate() {
+                    if let Some(pos) = u8x16::from_array(*block).simd_eq(needle).first_set() {
+                        return Some(i * 16 + pos);
+                    }
+                }
+                return memchr_naive(x, tail).map(|i| text.len() - tail.len() + i);
+            }
+
             // Scan for a single byte value by reading two `usize` words at a time.
             //
             // Split `text` in three parts
@@ -121,6 +135,20 @@ pub fn memrchr(x: u8, text: &[u8]) -> Option<usize> {
 }
 
 fn memrchr_aligned(x: u8, text: &[u8]) -> Option<usize> {
+    if cfg!(all(target_arch = "x86_64", target_feature = "sse2")) {
+        use crate::simd::cmp::SimdPartialEq;
+        use crate::simd::u8x16;
+
+        let needle = u8x16::splat(x);
+        let (prefix, blocks) = text.as_rchunks::<16>();
+        for (i, block) in blocks.iter().enumerate().rev() {
+            if let Some(pos) = u8x16::from_array(*block).simd_eq(needle).last_set() {
+                return Some(prefix.len() + i * 16 + pos);
+            }
+        }
+        return prefix.iter().rposition(|&b| b == x);
+    }
+
     // Scan for a single byte value by reading two `usize` words at a time.
     //
     // Split `text` in three parts:
